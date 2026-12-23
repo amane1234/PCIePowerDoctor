@@ -6,7 +6,7 @@
 
 PCIe 링크가 하나라도 깨어 있으면 CPU 패키지 전체가 깊이 잠들지 못합니다. 흔한 원인은 안 쓰는 카드리더처럼 macOS 드라이버가 없는 장치입니다. 드라이버가 없으니 링크 절전(ASPM)을 켜 줄 곳도 없습니다. 실제로 제 Comet Lake 노트북도 안 쓰는 Realtek RTS525A 카드리더를 떼어내기 전까지는 C3에서 더 내려가지 않았습니다.
 
-정보를 읽기만 하고 시스템 설정은 건드리지 않습니다. kext도 필요 없습니다.
+정보를 읽기만 하고 시스템 설정은 건드리지 않습니다. kext도 필요 없습니다. 파일은 `--plist`를 붙였을 때만 만듭니다.
 
 ## 사용법
 
@@ -40,6 +40,7 @@ python3 pciepowerdoctor.py --package
 |---|---|
 | `--package` | `powermetrics`로 패키지 C-state까지 측정 (암호 필요) |
 | `--live` | PCI 레지스터에서 현재 상태를 직접 읽음 (아래 설명 참고) |
+| `--plist [FILE]` | 시험해 볼 속성을 새 plist 파일로 저장. 기본 위치는 바탕화면의 `config.plist` (아래 설명 참고) |
 | `--seconds N` | 측정 시간(초), 기본값 30 |
 | `--json` | 결과를 JSON으로 출력 (항상 영어) |
 | `--lang ko\|en` | 출력 언어. 지정하지 않으면 터미널 언어(`LANG`)를 따름 |
@@ -84,6 +85,18 @@ macOS는 아래 두 가지가 다 있어야 이걸 허용합니다.
 1. 안 쓰는 장치면 바이오스에서 끄거나 떼어냅니다.
 2. 맞는 드라이버가 있으면 설치합니다.
 3. 해킨토시라면 OpenCore `config.plist`의 `DeviceProperties`에서, 결과에 나온 장치 경로에 `pci-aspm-default` = `<02000000>`(Data)을 넣습니다. 그러면 macOS가 링크 양쪽의 L1을 켭니다. **장치나 맥이 멈출 수도 있으니** 부팅되는 EFI를 꼭 따로 복사해 두세요.
+
+3번에 넣을 내용을 파일로 받고 싶으면 `--plist`를 붙이세요.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py | python3 - --package --plist
+```
+
+바탕화면에 `config.plist`가 생깁니다. 같은 이름의 파일이 이미 있으면 덮어쓰지 않고 `config-2.plist`처럼 번호를 붙입니다.
+
+- **완전한 `config.plist`가 아닙니다. EFI에 있는 파일과 바꿔치기하면 부팅이 안 됩니다.** ProperTree 같은 편집기로 두 파일을 열고, `DeviceProperties` > `Add` 아래 항목만 원래 파일에 복사하세요. 원래 파일에 같은 장치 경로가 이미 있으면 그 안에 `pci-aspm-default`만 추가하면 됩니다.
+- 첫 번째 장치만 켜져 있습니다. 나머지는 앞에 `#`이 붙어 있어 OpenCore가 건너뜁니다. 다음 장치를 시험할 때 `#`을 지우세요.
+- 이미 깊은 절전으로 잘 내려가고 있거나 시험해 볼 장치가 없으면 파일을 만들지 않습니다.
 
 장치 경로는 PCI 루트가 `PciRoot(0x0)`이라고 보고 만듭니다. 노트북이든 데스크톱이든 거의 다 그렇습니다.
 

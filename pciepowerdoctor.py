@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """PCIePowerDoctor: find PCIe devices that may keep an Intel Mac out of deep package C-states.
 
-Read only: it runs `ioreg`, `powermetrics` with --package, and reads PCI registers with --live. It changes nothing.
+Read only: it runs `ioreg`, `powermetrics` with --package, and reads PCI registers with --live.
+It changes nothing, and writes a file only with --plist: a new one, never over an existing one.
 """
 
 import argparse
@@ -11,8 +12,9 @@ import plistlib
 import re
 import subprocess
 import sys
+from xml.sax.saxutils import escape
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 # Link Control bits, as in the pci-aspm-default property (IOPCIFamily, IOPCIPrivate.h)
 L0S, L1, CLKREQ = 0x1, 0x2, 0x100
@@ -59,6 +61,20 @@ KOREAN = {
         "양쪽 다 ASPM L1을 지원하는데 꺼져 있습니다 (macOS 14까지는 부팅 때 값이라, 그 뒤에 드라이버가 켰을 수도 있습니다)",
     "Package C-states: %s": "패키지 C-state: %s",
     "unknown vendor": "제조사 미상",
+    "NOT a complete config.plist: the Mac does not start with this file alone. Copy the entries below DeviceProperties > Add into your own config.plist.":
+        "완전한 config.plist가 아닙니다. 이 파일만으로는 부팅되지 않습니다. DeviceProperties > Add 아래 항목만 원래 쓰던 config.plist에 복사하세요.",
+    "cannot write the file: %s": "파일을 저장할 수 없습니다: %s",
+    "%s exists already, and is left as it is": "%s 파일이 이미 있어서 건드리지 않았습니다",
+    "No plist was written: there is nothing to change.": "바꿀 필요가 없어서 plist 파일을 만들지 않았습니다.",
+    "No plist was written: no device was found for which pci-aspm-default could help.":
+        "pci-aspm-default로 나아질 만한 장치가 없어서 plist 파일을 만들지 않았습니다.",
+    "Written: %s": "파일을 만들었습니다: %s",
+    "This is NOT a complete config.plist. Never put it in place of the one in your EFI: copy its entries below DeviceProperties > Add into yours.":
+        "완전한 config.plist가 아니니 EFI에 있는 파일과 바꿔치기하면 안 됩니다. DeviceProperties > Add 아래 항목만 원래 파일에 복사하세요.",
+    "Only the first device is on. The others start with #, which OpenCore skips: remove the # to try the next one.":
+        "첫 번째 장치만 켜 두었습니다. 나머지는 앞에 #이 붙어 있어 OpenCore가 건너뜁니다. 다음 장치를 시험할 때 #을 지우세요.",
+    "write the properties to try into a new plist, to copy from into the config.plist of OpenCore (default: config.plist on the desktop)":
+        "시험해 볼 속성을 새 plist 파일로 저장. OpenCore의 config.plist에 복사해 넣는 용도 (기본값: 바탕화면의 config.plist)",
     "Stopped.": "중단했습니다.",
     "the device does not answer: it is probably switched off, and then it blocks nothing":
         "장치가 응답하지 않습니다. 전원이 꺼진 상태로 보이며, 그렇다면 절전을 막지 않습니다",
@@ -490,9 +506,81 @@ def conclude(rows, package):
     return "The package does not get to deep idle, but the PCIe links look fine. Look at USB devices, audio, running programs, and the package C-state limit in the firmware setup."
 
 
+def should_advise(package):
+    """No advice to change what works."""
+    return package is None or 0 < deepest_state(package) < 6
+
+
+def make_plist(rows):
+    """DeviceProperties for the config.plist of OpenCore, with the first device on and the others off."""
+    entries = []
+    for row in rows:
+        # OpenCore skips keys that start with #. Such a key also names the device, as editors drop XML comments
+        label = "%s: %s %s (%s) %s" % (row["verdict"], row["vendor"] or tr("unknown vendor"), tr(row["kind"]), row["id"], row["name"])
+        label = re.sub(r"[\x00-\x1f]", "", label)
+        entries.append("""\
+			<key>%s%s</key>
+			<dict>
+				<key>#device</key>
+				<string>%s</string>
+				<key>pci-aspm-default</key>
+				<data>AgAAAA==</data>
+			</dict>
+""" % ("#" if entries else "", row["device_path"], escape(label)))
+    return """\
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- %s -->
+<dict>
+	<key>DeviceProperties</key>
+	<dict>
+		<key>Add</key>
+		<dict>
+%s		</dict>
+	</dict>
+</dict>
+</plist>
+""" % (tr("NOT a complete config.plist: the Mac does not start with this file alone. Copy the entries below DeviceProperties > Add into your own config.plist."), "".join(entries))
+
+
+def write_plist(text, path=None):
+    """Write a new file, and return its path. Without a path: config.plist on the desktop, or config-2.plist and so on."""
+    if path is None:
+        # With sudo in front of this script, the desktop of root is not the one that is meant
+        home = os.path.expanduser("~" + (os.environ.get("SUDO_USER", "") if os.geteuid() == 0 else ""))
+        candidates = [os.path.join(home, "Desktop", "config%s.plist" % end) for end in [""] + ["-%d" % n for n in range(2, 100)]]
+    else:
+        candidates = [path]
+    try:
+        for candidate in candidates:
+            try:
+                with open(candidate, "x", encoding="utf-8") as file:
+                    file.write(text)
+                return candidate
+            except FileExistsError:
+                continue
+    except OSError as error:
+        raise DoctorError(tr("cannot write the file: %s") % error)
+    raise DoctorError(tr("%s exists already, and is left as it is") % candidates[-1])
+
+
+def save_plist(rows, package, path):
+    """For --plist. What to tell the user about it."""
+    rows = [row for row in rows if "device_path" in row]
+    if not should_advise(package):
+        return tr("No plist was written: there is nothing to change.")
+    if not rows:
+        return tr("No plist was written: no device was found for which pci-aspm-default could help.")
+    lines = [tr("Written: %s") % write_plist(make_plist(rows), path),
+             tr("This is NOT a complete config.plist. Never put it in place of the one in your EFI: copy its entries below DeviceProperties > Add into yours.")]
+    if len(rows) > 1:
+        lines.append(tr("Only the first device is on. The others start with #, which OpenCore skips: remove the # to try the next one."))
+    return "\n".join(lines)
+
+
 def print_report(rows, package, total):
-    # No advice to change what works
-    advise = package is None or 0 < deepest_state(package) < 6
+    advise = should_advise(package)
     if not rows:
         print(tr("No PCIe link below a root port was found."))
     for row in rows:
@@ -584,6 +672,7 @@ def main(arguments=None):
     parser = argparse.ArgumentParser(prog="pciepowerdoctor", allow_abbrev=False, description=tr("Find PCIe devices that may keep an Intel Mac out of deep package C-states. Changes nothing."))
     parser.add_argument("--package", action="store_true", help=tr("also measure the package C-states with powermetrics (asks for your password); leave the Mac idle meanwhile"))
     parser.add_argument("--live", action="store_true", help=tr("read the present state from the PCI registers (asks for your password; needs the boot-arg debug=0x100 and SIP that allows kernel debugging)"))
+    parser.add_argument("--plist", metavar="FILE", nargs="?", const="", help=tr("write the properties to try into a new plist, to copy from into the config.plist of OpenCore (default: config.plist on the desktop)"))
     parser.add_argument("--seconds", type=positive, default=30, help=tr("length of the --package measurement (default 30)"))
     parser.add_argument("--json", action="store_true", help=tr("print the report as JSON"))
     parser.add_argument("--input", metavar="FILE", help=tr("read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac"))
@@ -607,6 +696,7 @@ def main(arguments=None):
             print(tr("macOS refused access to the PCI registers, so --live is left out. It needs the boot-arg debug=0x100 and SIP that allows kernel debugging (bit 0x4 of csr-active-config)."), file=sys.stderr)
         rows = report(devices)
         package = measure_package(options.seconds) if options.package else None
+        saved = None if options.plist is None else save_plist(rows, package, options.plist or None)
     except DoctorError as error:
         print(tr("error: %s") % error, file=sys.stderr)
         return 2
@@ -618,6 +708,8 @@ def main(arguments=None):
                           "conclusion": conclude(rows, package)}, indent=2))
     else:
         print_report(rows, package, len(devices))
+    if saved:
+        print("\n" + saved, file=sys.stderr if options.json else sys.stdout)
     return 1 if any(row["verdict"] == SUSPECT for row in rows) else 0
 
 

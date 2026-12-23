@@ -6,7 +6,7 @@ Finds PCIe devices that may keep an Intel Mac or Hackintosh out of deep package 
 
 A PCIe link that stays awake keeps the whole processor package awake. A typical culprit is a device without a macOS driver, such as an unused card reader: nothing ever turns on its link power management (ASPM). On one Comet Lake laptop, the package never went below C3 until an unused Realtek RTS525A card reader was removed.
 
-The tool only reads. It needs no kernel extension, and it changes nothing.
+The tool only reads. It needs no kernel extension, and it changes nothing. It writes a file only if you ask for one with `--plist`.
 
 ## Usage
 
@@ -40,6 +40,7 @@ python3 pciepowerdoctor.py --package
 |---|---|
 | `--package` | Measure the package C-states with `powermetrics` (asks for your password) |
 | `--live` | Read the present state from the PCI registers, see below |
+| `--plist [FILE]` | Write the properties to try into a new plist, by default `config.plist` on the desktop, see below |
 | `--seconds N` | Length of that measurement, 30 seconds by default |
 | `--json` | Print the report as JSON (always in English) |
 | `--lang en\|ko` | Language of the messages; by default that of the terminal (`LANG`) |
@@ -92,6 +93,18 @@ Try one thing at a time, and compare `--package` before and after:
 1. Turn the device off in the firmware setup, or remove it, if you do not need it.
 2. Install a driver for it, if there is one.
 3. On a Hackintosh, add `pci-aspm-default` = `<02000000>` (Data) to the device path shown, under `DeviceProperties` in OpenCore's `config.plist`. macOS then turns on L1 at both ends of the link. **This can hang the device or the Mac.** Keep a bootable copy of your EFI.
+
+To get step 3 as a file to copy from, add `--plist`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py | python3 - --package --plist
+```
+
+This writes `config.plist` to the desktop, or `config-2.plist` and so on if there is one already.
+
+- **It is not a complete `config.plist`. Never put it in place of the one in your EFI, or the Mac will not start.** Open both files, for example in ProperTree, and copy the entries below `DeviceProperties` > `Add` into yours. If yours has the same device path already, add only `pci-aspm-default` there.
+- Only the first device is on. The others start with `#`, which OpenCore skips. Remove the `#` to try the next one.
+- No file is written if the package already sleeps deeply, or if there is no device to try.
 
 The path assumes that the PCI root is `PciRoot(0x0)`, as on nearly all laptops and desktops.
 

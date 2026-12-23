@@ -347,6 +347,60 @@ class Program(unittest.TestCase):
         self.assertEqual((code, len(report["links"]), report["package_c_states"]), (1, 1, None))
 
 
+class Plist(unittest.TestCase):
+    PATHS = ["PciRoot(0x0)/Pci(0x1D,0x4)/Pci(0x0,0x0)", "#PciRoot(0x0)/Pci(0x1B,0x0)/Pci(0x0,0x0)"]
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = folder.name
+        os.mkdir(os.path.join(self.home, "Desktop"))
+        self.found = rows(port("1B", nub("A<&>--B", "0", (0x144D, 0xA808), 0x010802, 0, aspm=0, children=[driver("D")])),
+                          port("1D,4", card_reader()), port("1C", card_reader(aspm=2)))
+
+    def save(self, found, package=None, path=None):
+        with mock.patch.dict(os.environ, {"HOME": self.home}), mock.patch.object(doctor.os, "geteuid", return_value=501):
+            return doctor.save_plist(found, package, path)
+
+    def desktop(self):
+        return sorted(os.listdir(os.path.join(self.home, "Desktop")))
+
+    def test_content(self):
+        self.addCleanup(setattr, doctor, "language", "en")
+        for doctor.language in ("ko", "en"):
+            tree = plistlib.loads(doctor.make_plist([row for row in self.found if "device_path" in row]).encode())
+            self.assertEqual(list(tree), ["DeviceProperties"])
+            added = tree["DeviceProperties"]["Add"]
+            # The suspect first and on, the other one off, and nothing for the device that is fine
+            self.assertEqual(list(added), self.PATHS)
+            for entry in added.values():
+                self.assertEqual(entry["pci-aspm-default"], b"\x02\0\0\0")
+            self.assertIn("A<&>--B", added[self.PATHS[1]]["#device"])
+
+    def test_never_overwrites(self):
+        for name in ("config.plist", "config-2.plist", "config-3.plist"):
+            self.assertIn(os.path.join(self.home, "Desktop", name), self.save(self.found))
+        self.assertEqual(self.desktop(), ["config-2.plist", "config-3.plist", "config.plist"])
+        path = os.path.join(self.home, "mine.plist")
+        self.save(self.found, path=path)
+        with open(path, "a") as file:
+            file.write("mine")
+        with self.assertRaises(doctor.DoctorError):
+            self.save(self.found, path=path)
+        with open(path, encoding="utf-8") as file:
+            self.assertTrue(file.read().endswith("mine"))
+
+    def test_nothing_to_write(self):
+        self.assertIn("nothing to change", self.save(self.found, {3: 1.0, 8: 60.0}))
+        self.assertIn("no device was found", self.save(rows(port("1C", card_reader(aspm=2)))))
+        self.assertEqual(self.desktop(), [])
+
+    def test_no_desktop(self):
+        os.rmdir(os.path.join(self.home, "Desktop"))
+        with self.assertRaises(doctor.DoctorError):
+            self.save(self.found)
+
+
 class Language(unittest.TestCase):
     def tearDown(self):
         doctor.language = "en"

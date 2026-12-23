@@ -48,3 +48,30 @@ jobs:
               print({key: root.get(key) for key in ("IOObjectClass", "IORegistryEntryName", "IORegistryEntryLocation", "IORegistryEntryID", "pcidebug", "vendor-id", "class-code", "IOPCIExpressCapabilities", "IOPCIExpressLinkCapabilities", "pci-aspm-default")})
               print("  children:", [(child.get("IOObjectClass"), len(child)) for child in root.get("IORegistryEntryChildren", [])])
           PY
+      - name: Check the plist with OpenCore's validator
+        if: runner.os == 'macOS'
+        env:
+          OPENCORE: "1.0.8"
+        run: |
+          curl -fsSL -o oc.zip "https://github.com/acidanthera/OpenCorePkg/releases/download/$OPENCORE/OpenCore-$OPENCORE-RELEASE.zip"
+          unzip -q oc.zip -d oc
+          /usr/bin/python3 tests/sample_registry.py registry.plist
+          /usr/bin/python3 - --lang ko --plist --input registry.plist < pciepowerdoctor.py || test $? -eq 1
+          plutil -lint ~/Desktop/config.plist
+          /usr/bin/python3 - <<'PY'
+          import os, plistlib
+          with open("oc/Docs/Sample.plist", "rb") as file:
+              config = plistlib.load(file)
+          with open(os.path.expanduser("~/Desktop/config.plist"), "rb") as file:
+              added = plistlib.load(file)["DeviceProperties"]["Add"]
+          assert len(added) == 2, added
+          config["DeviceProperties"]["Add"].update(added)
+          with open("merged.plist", "wb") as file:
+              plistlib.dump(config, file)
+          PY
+          oc/Utilities/ocvalidate/ocvalidate oc/Docs/Sample.plist > before.txt || true
+          oc/Utilities/ocvalidate/ocvalidate merged.plist > after.txt || true
+          cat after.txt
+          grep -q "ocvalidate" after.txt || grep -qi "completed validating" after.txt
+          # The entries may add no complaint to those about the sample itself
+          diff <(sed 's/ in [0-9]* ms//; s/[^ ]*\.plist//' before.txt) <(sed 's/ in [0-9]* ms//; s/[^ ]*\.plist//' after.txt)
