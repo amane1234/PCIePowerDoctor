@@ -1,8 +1,10 @@
+import ast
 import contextlib
 import io
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -168,7 +170,6 @@ class Program(unittest.TestCase):
         """curl ... | python3 -"""
         with open(doctor.__file__, "rb") as file:
             source = file.read()
-        source.decode("ascii")
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "ioreg.plist")
             with open(path, "wb") as file:
@@ -189,24 +190,66 @@ class Program(unittest.TestCase):
                 file.write(raw)
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = doctor.main(["--input", path, *arguments])
+                code = doctor.main(["--input", path, "--lang", "en", *arguments])
             return code, out.getvalue(), err.getvalue()
 
     def test_exit_codes(self):
         code, out, _ = self.main(plistlib.dumps([port("1D", card_reader())]))
         self.assertEqual(code, 1)
         self.assertIn("[SUSPECT]", out)
-        self.assertIn("1 suspect,", out)
-        self.assertIn("set: none", out)
+        self.assertIn("Suspects: 1,", out)
+        self.assertIn("set: off", out)
         self.assertEqual(self.main(plistlib.dumps([port("1D", card_reader(aspm=2))]))[0], 0)
         code, out, err = self.main(b"garbage")
         self.assertEqual((code, out), (2, ""))
         self.assertTrue(err.startswith("error: "))
 
+    def test_korean(self):
+        raw = plistlib.dumps([port("1D", card_reader())])
+        code, out, _ = self.main(raw, "--lang", "ko")
+        self.assertEqual(code, 1)
+        self.assertIn("[SUSPECT]", out)
+        self.assertIn("드라이버: 없음", out)
+        self.assertIn("설정 상태: 꺼짐", out)
+        self.assertIn("SUSPECT 1개", out)
+        self.assertTrue(self.main(b"garbage", "--lang=ko")[2].startswith("오류: "))
+        # Programs read the JSON: it does not depend on the language
+        self.assertEqual(self.main(raw, "--json", "--lang", "ko"), self.main(raw, "--json"))
+
     def test_json(self):
         code, out, _ = self.main(plistlib.dumps([port("1D", card_reader())]), "--json")
         report = json.loads(out)
         self.assertEqual((code, len(report["links"]), report["package_c_states"]), (1, 1, None))
+
+
+class Language(unittest.TestCase):
+    def tearDown(self):
+        doctor.language = "en"
+
+    def test_terminal_language(self):
+        for environment, expected in (
+                ({"LANG": "ko_KR.UTF-8"}, "ko"), ({"LANG": "ko"}, "ko"), ({"LANG": "en_US.UTF-8"}, "en"), ({}, "en"),
+                ({"LANG": "kok_IN"}, "en"), ({"LC_ALL": "C", "LANG": "ko_KR.UTF-8"}, "en"),
+                ({"LC_ALL": "", "LANG": "ko_KR.UTF-8"}, "ko"), ({"LC_MESSAGES": "ko_KR.UTF-8", "LANG": "en_US"}, "ko")):
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(doctor.terminal_language(), expected, environment)
+
+    def test_every_message_is_translated(self):
+        with open(doctor.__file__, encoding="utf-8") as file:
+            tree = ast.parse(file.read())
+        messages = set(doctor.CLASSES.values()) - {"NVMe SSD", "GPU"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tr" and isinstance(node.args[0], ast.Constant):
+                messages.add(node.args[0].value)
+            if isinstance(node, ast.FunctionDef) and node.name == "diagnose":
+                messages |= {inner.value.elts[1].value for inner in ast.walk(node) if isinstance(inner, ast.Return)}
+        # Chosen by a table in print_report
+        messages |= {"never by macOS", "off"}
+        self.assertEqual(messages, set(doctor.KOREAN))
+
+    def test_same_placeholders(self):
+        for english, korean in doctor.KOREAN.items():
+            self.assertEqual(re.findall(r"%[sd]", english), re.findall(r"%[sd]", korean), english)
 
 
 if __name__ == "__main__":

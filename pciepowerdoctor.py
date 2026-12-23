@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # Link Control bits, as in the pci-aspm-default property (IOPCIFamily, IOPCIPrivate.h)
 L0S, L1, CLKREQ = 0x1, 0x2, 0x100
@@ -28,6 +28,81 @@ CLASSES = {
     0x0300: "GPU", 0x0302: "GPU", 0x0403: "audio", 0x0604: "PCI bridge", 0x0805: "SD card reader",
     0x0880: "system peripheral", 0x0C03: "USB controller", 0xFF00: "vendor specific",
 }
+
+# Messages in Korean. Those not listed stay in English, as do the verdicts and the JSON report
+KOREAN = {
+    "SATA controller": "SATA 컨트롤러", "Ethernet": "이더넷", "Wi-Fi/network": "Wi-Fi/네트워크", "audio": "오디오",
+    "PCI bridge": "PCI 브리지", "SD card reader": "SD 카드리더", "system peripheral": "시스템 장치",
+    "USB controller": "USB 컨트롤러", "vendor specific": "기타 장치",
+    "the port above it reports no link capabilities":
+        "이 장치가 연결된 포트의 링크 정보를 읽을 수 없습니다",
+    "the device does not support ASPM L1: the link stays awake unless the device is powered down":
+        "장치가 ASPM L1을 지원하지 않습니다. 장치 전원이 꺼지지 않는 한 링크가 계속 깨어 있습니다",
+    "the port above it does not support ASPM L1: the link stays awake unless the device is powered down":
+        "장치가 연결된 포트가 ASPM L1을 지원하지 않습니다. 장치 전원이 꺼지지 않는 한 링크가 계속 깨어 있습니다",
+    "both ends support ASPM L1, macOS never set it, and no driver is attached that could; the firmware may have left it off":
+        "양쪽 다 ASPM L1을 지원하지만 macOS가 설정한 적이 없고, 켜 줄 드라이버도 없습니다. 바이오스가 꺼 둔 채일 수 있습니다",
+    "both ends support ASPM L1, but macOS never set it: only the firmware's setting counts, which is not visible":
+        "양쪽 다 ASPM L1을 지원하지만 macOS가 설정한 적이 없습니다. 바이오스 설정을 따르는데, 그 값은 볼 수 없습니다",
+    "ASPM L1 is on": "ASPM L1이 켜져 있습니다",
+    "both ends support ASPM L1, it is off, and no driver is attached that could turn it on":
+        "양쪽 다 ASPM L1을 지원하는데 꺼져 있고, 켜 줄 드라이버도 없습니다",
+    "both ends support ASPM L1, but it is off (up to macOS 14: was off at boot, its driver may have changed it)":
+        "양쪽 다 ASPM L1을 지원하는데 꺼져 있습니다 (macOS 14까지는 부팅 때 값이라, 그 뒤에 드라이버가 켰을 수도 있습니다)",
+    "Package C-states: %s": "패키지 C-state: %s",
+    "The package reached C%d, so nothing blocks deep idle all the time.":
+        "C%d까지 내려갔습니다. 깊은 절전을 계속 막고 있는 장치는 없습니다.",
+    "The package never went below C%d. If the Mac was idle, something keeps it awake; a PCIe link is one possible cause.":
+        "C%d보다 깊이 내려가지 못했습니다. 맥을 쓰지 않고 있었다면 뭔가가 막고 있는 것이고, PCIe 링크 때문일 수 있습니다.",
+    "No PCIe link below a root port was found.": "루트 포트에 연결된 PCIe 장치를 찾지 못했습니다.",
+    "none": "없음",
+    "off": "꺼짐",
+    "never by macOS": "macOS가 설정한 적 없음",
+    "driver: %s": "드라이버: %s",
+    "ASPM: supported by device %s, by port %s; set: %s": "ASPM: 장치 지원 %s, 포트 지원 %s, 설정 상태: %s",
+    "to try: pci-aspm-default = <02000000> (Data) on %s": "시험해 볼 값: pci-aspm-default = <02000000> (Data), 경로 %s",
+    "Suspects: %d, to check: %d, links in total: %d.": "SUSPECT %d개, CHECK %d개, 전체 링크 %d개",
+    "Turning ASPM on can hang a device or the Mac. Keep a bootable copy of your EFI and change one device at a time.":
+        "ASPM을 켜면 장치나 맥이 멈출 수도 있습니다. 부팅되는 EFI를 따로 복사해 두고, 한 번에 한 장치씩만 바꿔 보세요.",
+    "A suspect is a lead, not a proof: compare --package before and after a change.":
+        "SUSPECT가 나왔다고 꼭 그 장치가 범인인 건 아닙니다. 바꾸기 전후의 --package 결과를 비교해 보세요.",
+    "powermetrics needs administrator rights: sudo may ask for your password.":
+        "powermetrics를 관리자 권한으로 실행합니다. 암호를 물어볼 수 있습니다.",
+    "Measuring for %d s, leave the Mac idle...": "%d초 동안 측정합니다. 맥을 만지지 말고 그대로 두세요...",
+    "error: %s": "오류: %s",
+    "ioreg returned nothing: no PCI device found": "ioreg 결과가 비어 있습니다. PCI 장치를 찾지 못했습니다",
+    "cannot parse the ioreg output: %s": "ioreg 결과를 해석할 수 없습니다: %s",
+    "the file is no ioreg archive (ioreg -a)": "ioreg -a로 저장한 파일이 아닙니다",
+    "no PCI device found (this tool needs an Intel Mac)": "PCI 장치를 찾지 못했습니다 (인텔 맥에서만 쓸 수 있습니다)",
+    "cannot run %s: %s (macOS only)": "%s 명령을 실행할 수 없습니다: %s (macOS 전용)",
+    "%s failed: %s": "%s 실행에 실패했습니다: %s",
+    "powermetrics reported no package C-states (Intel Macs only)":
+        "powermetrics 결과에 패키지 C-state가 없습니다 (인텔 맥에서만 나옵니다)",
+    "must be 1 to 3600": "1부터 3600 사이여야 합니다",
+    "--package measures this Mac and cannot be combined with --input":
+        "--package는 지금 쓰는 맥을 측정하므로 --input과 함께 쓸 수 없습니다",
+    "Find PCIe devices that may keep an Intel Mac out of deep package C-states. Changes nothing.":
+        "인텔 맥이 깊은 패키지 C-state로 못 내려가게 막는 PCIe 장치를 찾습니다. 시스템 설정은 건드리지 않습니다.",
+    "also measure the package C-states with powermetrics (asks for your password); leave the Mac idle meanwhile":
+        "powermetrics로 패키지 C-state까지 측정 (암호 필요). 측정 중에는 맥을 만지지 마세요",
+    "length of the --package measurement (default 30)": "--package 측정 시간(초), 기본값 30",
+    "print the report as JSON": "결과를 JSON으로 출력 (항상 영어)",
+    "read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac":
+        "지금 쓰는 맥 대신 `ioreg -a -r -c IOPCIDevice` 결과를 저장한 파일을 분석",
+    "language of the messages (default: that of the terminal)": "출력 언어 (기본값: 터미널 언어)",
+}
+
+language = "en"
+
+
+def tr(text):
+    return KOREAN.get(text, text) if language == "ko" else text
+
+
+def terminal_language():
+    # The first one that is set wins, as in setlocale(3)
+    locale = next(filter(None, map(os.environ.get, ("LC_ALL", "LC_MESSAGES", "LANG"))), "")
+    return "ko" if re.match(r"ko(?![A-Za-z])", locale) else "en"
 
 
 class DoctorError(Exception):
@@ -113,15 +188,15 @@ def parse_registry(data):
     # ioreg does not escape control characters, which XML forbids
     data = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", b"", data)
     if not data.strip():
-        raise DoctorError("ioreg returned nothing: no PCI device found")
+        raise DoctorError(tr("ioreg returned nothing: no PCI device found"))
     try:
         roots = plistlib.loads(data)
     except Exception as error:
-        raise DoctorError("cannot parse the ioreg output: %s" % error)
+        raise DoctorError(tr("cannot parse the ioreg output: %s") % error)
     if isinstance(roots, dict):
         roots = [roots]
     if not isinstance(roots, list):
-        raise DoctorError("the file is no ioreg archive (ioreg -a)")
+        raise DoctorError(tr("the file is no ioreg archive (ioreg -a)"))
 
     devices = {}
 
@@ -146,7 +221,7 @@ def parse_registry(data):
     for root in roots:
         walk(root, None)
     if not devices:
-        raise DoctorError("no PCI device found (this tool needs an Intel Mac)")
+        raise DoctorError(tr("no PCI device found (this tool needs an Intel Mac)"))
     return list(devices.values())
 
 
@@ -157,8 +232,9 @@ def diagnose(device):
     if port is None:
         return UNKNOWN, "the port above it reports no link capabilities"
     if not supported & port & L1:
-        side = "the device" if not supported & L1 else "the port above it"
-        return CHECK, "%s does not support ASPM L1: the link stays awake unless the device is powered down" % side
+        if not supported & L1:
+            return CHECK, "the device does not support ASPM L1: the link stays awake unless the device is powered down"
+        return CHECK, "the port above it does not support ASPM L1: the link stays awake unless the device is powered down"
     # Up to macOS 14 pci-aspm-default is what the hardware had at boot. Since macOS 15 it is what macOS or a driver set
     # last, and missing when nobody did: then the setting of the firmware remains, which the registry does not show
     if device.aspm_enabled is None:
@@ -204,44 +280,42 @@ def parse_package(text):
 
 def package_text(states):
     deepest = max((state for state, share in states.items() if share > 0), default=0)
-    line = "Package C-states: " + ", ".join("C%d %.1f%%" % item for item in sorted(states.items()))
+    line = tr("Package C-states: %s") % ", ".join("C%d %.1f%%" % item for item in sorted(states.items()))
     if deepest >= 6:
-        return line + "\nThe package reached C%d, so nothing blocks deep idle all the time." % deepest
-    return line + ("\nThe package never went below %s. If the Mac was idle, something keeps it awake; "
-                   "a PCIe link is one possible cause." % ("C%d" % deepest if deepest else "C0"))
+        return line + "\n" + tr("The package reached C%d, so nothing blocks deep idle all the time.") % deepest
+    return line + "\n" + tr("The package never went below C%d. If the Mac was idle, something keeps it awake; a PCIe link is one possible cause.") % deepest
 
 
 def print_report(rows, package):
     if not rows:
-        print("No PCIe link below a root port was found.")
+        print(tr("No PCIe link below a root port was found."))
     for row in rows:
-        print("[%s] %s  %s  %s  %s" % (row["verdict"], row["address"] or "?", row["id"], row["kind"], row["name"]))
-        print("    driver: %s" % (", ".join(row["drivers"]) or "none"))
-        print("    ASPM: supported by device %s, by port %s; set: %s" % (
-            row["aspm_supported"], row["aspm_port_supported"], row["aspm_set"] if row["aspm_set"] != "?" else "never by macOS"))
-        print("    %s" % row["reason"])
+        print("[%s] %s  %s  %s  %s" % (row["verdict"], row["address"] or "?", row["id"], tr(row["kind"]), row["name"]))
+        print("    " + tr("driver: %s") % (", ".join(row["drivers"]) or tr("none")))
+        print("    " + tr("ASPM: supported by device %s, by port %s; set: %s") % (
+            tr(row["aspm_supported"]), tr(row["aspm_port_supported"]),
+            tr({"?": "never by macOS", "none": "off"}.get(row["aspm_set"], row["aspm_set"]))))
+        print("    " + tr(row["reason"]))
         if "device_path" in row:
-            print("    to try: pci-aspm-default = <02000000> (Data) on %s" % row["device_path"])
+            print("    " + tr("to try: pci-aspm-default = <02000000> (Data) on %s") % row["device_path"])
         print()
     if package is not None:
         print(package_text(package))
         print()
-    suspects = sum(row["verdict"] == SUSPECT for row in rows)
-    print("%d suspect%s, %d to check, %d link%s in total." % (
-        suspects, "" if suspects == 1 else "s", sum(row["verdict"] == CHECK for row in rows),
-        len(rows), "" if len(rows) == 1 else "s"))
+    verdicts = [row["verdict"] for row in rows]
+    print(tr("Suspects: %d, to check: %d, links in total: %d.") % (verdicts.count(SUSPECT), verdicts.count(CHECK), len(rows)))
     if any("device_path" in row for row in rows):
-        print("Turning ASPM on can hang a device or the Mac. Keep a bootable copy of your EFI and change one device at a time.")
-    print("A suspect is a lead, not a proof: compare --package before and after a change.")
+        print(tr("Turning ASPM on can hang a device or the Mac. Keep a bootable copy of your EFI and change one device at a time."))
+    print(tr("A suspect is a lead, not a proof: compare --package before and after a change."))
 
 
 def run(command):
     try:
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as error:
-        raise DoctorError("cannot run %s: %s (macOS only)" % (command[0], error))
+        raise DoctorError(tr("cannot run %s: %s (macOS only)") % (command[0], error))
     if result.returncode:
-        raise DoctorError("%s failed: %s" % (command[0], result.stderr.decode(errors="replace").strip()))
+        raise DoctorError(tr("%s failed: %s") % (command[0], result.stderr.decode(errors="replace").strip()))
     return result.stdout
 
 
@@ -249,32 +323,38 @@ def measure_package(seconds):
     """Only powermetrics runs as root, never this script: that matters when it comes straight from the network."""
     command = ["/usr/bin/powermetrics", "--samplers", "cpu_power", "-n", "1", "-i", str(seconds * 1000)]
     if os.geteuid() != 0:
-        print("powermetrics needs administrator rights: sudo may ask for your password.", file=sys.stderr)
+        print(tr("powermetrics needs administrator rights: sudo may ask for your password."), file=sys.stderr)
         command.insert(0, "sudo")
-    print("Measuring for %d s, leave the Mac idle..." % seconds, file=sys.stderr)
+    print(tr("Measuring for %d s, leave the Mac idle...") % seconds, file=sys.stderr)
     package = parse_package(run(command).decode(errors="replace"))
     if package is None:
-        raise DoctorError("powermetrics reported no package C-states (Intel Macs only)")
+        raise DoctorError(tr("powermetrics reported no package C-states (Intel Macs only)"))
     return package
 
 
 def positive(text):
     value = int(text)
     if not 1 <= value <= 3600:
-        raise argparse.ArgumentTypeError("must be 1 to 3600")
+        raise argparse.ArgumentTypeError(tr("must be 1 to 3600"))
     return value
 
 
 def main(arguments=None):
-    parser = argparse.ArgumentParser(prog="pciepowerdoctor", description="Find PCIe devices that may keep an Intel Mac out of deep package C-states. Changes nothing.")
-    parser.add_argument("--package", action="store_true", help="also measure the package C-states with powermetrics (asks for your password); leave the Mac idle meanwhile")
-    parser.add_argument("--seconds", type=positive, default=30, help="length of the --package measurement (default 30)")
-    parser.add_argument("--json", action="store_true", help="print the report as JSON")
-    parser.add_argument("--input", metavar="FILE", help="read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac")
+    global language
+    # The language must be known before the help texts are made: look for --lang ahead of the real parser
+    words = sys.argv[1:] if arguments is None else arguments
+    chosen = re.findall(r"^--lang[=\n](en|ko)$", "\n".join(words), re.MULTILINE)
+    language = chosen[-1] if chosen else terminal_language()
+    parser = argparse.ArgumentParser(prog="pciepowerdoctor", allow_abbrev=False, description=tr("Find PCIe devices that may keep an Intel Mac out of deep package C-states. Changes nothing."))
+    parser.add_argument("--package", action="store_true", help=tr("also measure the package C-states with powermetrics (asks for your password); leave the Mac idle meanwhile"))
+    parser.add_argument("--seconds", type=positive, default=30, help=tr("length of the --package measurement (default 30)"))
+    parser.add_argument("--json", action="store_true", help=tr("print the report as JSON"))
+    parser.add_argument("--input", metavar="FILE", help=tr("read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac"))
+    parser.add_argument("--lang", choices=("en", "ko"), help=tr("language of the messages (default: that of the terminal)"))
     parser.add_argument("--version", action="version", version=VERSION)
     options = parser.parse_args(arguments)
     if options.input and options.package:
-        parser.error("--package measures this Mac and cannot be combined with --input")
+        parser.error(tr("--package measures this Mac and cannot be combined with --input"))
     try:
         if options.input:
             try:
@@ -288,7 +368,7 @@ def main(arguments=None):
         rows = report(parse_registry(data))
         package = measure_package(options.seconds) if options.package else None
     except DoctorError as error:
-        print("error: %s" % error, file=sys.stderr)
+        print(tr("error: %s") % error, file=sys.stderr)
         return 2
     if options.json:
         print(json.dumps({"version": VERSION, "links": rows, "package_c_states": package}, indent=2))
@@ -298,4 +378,6 @@ def main(arguments=None):
 
 
 if __name__ == "__main__":
+    # Terminals that cannot show Korean: print question marks instead of failing
+    sys.stdout.reconfigure(errors="replace")
     sys.exit(main())

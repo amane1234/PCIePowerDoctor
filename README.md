@@ -40,7 +40,8 @@ python3 pciepowerdoctor.py --package
 |---|---|
 | `--package` | Measure the package C-states with `powermetrics` (asks for your password) |
 | `--seconds N` | Length of that measurement, 30 seconds by default |
-| `--json` | Print the report as JSON |
+| `--json` | Print the report as JSON (always in English) |
+| `--lang en\|ko` | Language of the messages; by default that of the terminal (`LANG`) |
 | `--input FILE` | Read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac |
 
 The exit code is 0 without suspects, 1 with at least one suspect, and 2 after an error.
@@ -52,7 +53,7 @@ Example (made up):
 ```
 [SUSPECT] 2:0:0  pci10ec,525a  vendor specific  RTSX
     driver: none
-    ASPM: supported by device L0s+L1, by port L0s+L1; set: none
+    ASPM: supported by device L0s+L1, by port L0s+L1; set: off
     both ends support ASPM L1, it is off, and no driver is attached that could turn it on
     to try: pci-aspm-default = <02000000> (Data) on PciRoot(0x0)/Pci(0x1D,0x4)/Pci(0x0,0x0)
 ```

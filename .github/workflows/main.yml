@@ -32,7 +32,7 @@ jobs:
           /usr/bin/python3 - < pciepowerdoctor.py || status=$?
           test "$status" -le 1
           # A virtual machine may report no package C-states, so this only shows what happens
-          /usr/bin/python3 - --package --seconds 2 < pciepowerdoctor.py || echo "exit code $?"
+          /usr/bin/python3 - --package --seconds 2 --lang ko < pciepowerdoctor.py || echo "exit code $?"
           ioreg -a -r -c IOPCIDevice > ioreg.plist
           /usr/bin/python3 - <<'PY'
           import plistlib

@@ -40,8 +40,11 @@ python3 pciepowerdoctor.py --package
 |---|---|
 | `--package` | `powermetrics`로 패키지 C-state까지 측정 (암호 필요) |
 | `--seconds N` | 측정 시간(초), 기본값 30 |
-| `--json` | 결과를 JSON으로 출력 |
+| `--json` | 결과를 JSON으로 출력 (항상 영어) |
+| `--lang ko\|en` | 출력 언어. 지정하지 않으면 터미널 언어(`LANG`)를 따름 |
 | `--input FILE` | 지금 쓰는 맥 대신 `ioreg -a -r -c IOPCIDevice` 결과를 저장한 파일을 분석 |
+
+터미널 언어가 한국어면 결과도 한국어로 나옵니다. 영어로 나오면 명령 맨 뒤에 `--lang ko`를 붙이세요.
 
 종료 코드는 의심 장치가 없으면 0, 있으면 1, 오류가 나면 2입니다.
 
