@@ -12,19 +12,33 @@ The tool only reads. It needs no kernel extension and no boot argument, and it c
 
 You need Python 3.8 or newer, which comes with the Xcode command line tools (`xcode-select --install`).
 
+Run it without installing anything:
+
 ```bash
-python3 pciepowerdoctor.py
+curl -fsSL https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py | python3 -
 ```
 
 To also measure which package C-states are reached, leave the Mac idle and run:
 
 ```bash
-sudo python3 pciepowerdoctor.py --package
+curl -fsSL https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py | python3 - --package
+```
+
+This asks for your password, because `powermetrics` needs administrator rights. Only `powermetrics` gets them: do not put `sudo` in front of `python3`.
+
+To read the script before you run it, download it first:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py
+```
+
+```bash
+python3 pciepowerdoctor.py --package
 ```
 
 | Option | Description |
 |---|---|
-| `--package` | Measure the package C-states with `powermetrics` (needs `sudo`) |
+| `--package` | Measure the package C-states with `powermetrics` (asks for your password) |
 | `--seconds N` | Length of that measurement, 30 seconds by default |
 | `--json` | Print the report as JSON |
 | `--input FILE` | Read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac |

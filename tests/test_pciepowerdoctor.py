@@ -3,9 +3,11 @@ import io
 import json
 import os
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import pciepowerdoctor as doctor  # noqa: E402
@@ -150,8 +152,36 @@ class Package(unittest.TestCase):
     def test_other_output(self):
         self.assertIsNone(doctor.parse_package("CPU Power: 20 mW\n"))
 
+    def test_only_powermetrics_is_root(self):
+        for user, first in ((501, "sudo"), (0, "/usr/bin/powermetrics")):
+            with mock.patch.object(doctor.os, "geteuid", return_value=user), \
+                    mock.patch.object(doctor, "run", return_value=self.TEXT.encode()) as run, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(doctor.measure_package(30)[3], 87.0)
+            command = run.call_args[0][0]
+            self.assertEqual(command[0], first)
+            self.assertIn("30000", command)
+
 
 class Program(unittest.TestCase):
+    def test_piped(self):
+        """curl ... | python3 -"""
+        with open(doctor.__file__, "rb") as file:
+            source = file.read()
+        source.decode("ascii")
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "ioreg.plist")
+            with open(path, "wb") as file:
+                plistlib.dump([port("1D", card_reader())], file)
+            result = subprocess.run([sys.executable, "-", "--input", path], input=source, stdout=subprocess.PIPE)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"[SUSPECT]", result.stdout)
+            # A download cut off anywhere must not run half of the program
+            for size in range(0, len(source) - 20, 997):
+                result = subprocess.run([sys.executable, "-", "--input", path], input=source[:size],
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.assertEqual(result.stdout, b"")
+
     def main(self, raw, *arguments):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "ioreg.plist")

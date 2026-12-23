@@ -12,19 +12,33 @@ PCIe 링크 하나가 깨어 있으면 프로세서 패키지 전체가 깨어 �
 
 Python 3.8 이상이 필요합니다. Xcode 명령줄 도구(`xcode-select --install`)에 포함되어 있습니다.
 
+설치 없이 바로 실행할 수 있습니다.
+
 ```bash
-python3 pciepowerdoctor.py
+curl -fsSL https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py | python3 -
 ```
 
 패키지가 어느 C-state까지 들어가는지도 재려면, 맥을 쓰지 않는 상태로 두고 실행하세요.
 
 ```bash
-sudo python3 pciepowerdoctor.py --package
+curl -fsSL https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py | python3 - --package
+```
+
+`powermetrics`에 관리자 권한이 필요해서 암호를 묻습니다. 권한은 `powermetrics`에만 쓰이므로 `python3` 앞에 `sudo`를 붙이지 마세요.
+
+내용을 먼저 확인하고 싶다면 파일로 받은 뒤 실행하세요.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py
+```
+
+```bash
+python3 pciepowerdoctor.py --package
 ```
 
 | 옵션 | 설명 |
 |---|---|
-| `--package` | `powermetrics`로 패키지 C-state를 측정합니다(`sudo` 필요) |
+| `--package` | `powermetrics`로 패키지 C-state를 측정합니다(암호를 묻습니다) |
 | `--seconds N` | 측정 시간. 기본값은 30초입니다 |
 | `--json` | 결과를 JSON으로 출력합니다 |
 | `--input FILE` | 이 맥 대신, 저장해 둔 `ioreg -a -r -c IOPCIDevice` 결과를 읽습니다 |

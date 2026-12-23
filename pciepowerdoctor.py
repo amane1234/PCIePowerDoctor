@@ -6,12 +6,13 @@ Read only: it runs `ioreg` (and `powermetrics` with --package), and changes noth
 
 import argparse
 import json
+import os
 import plistlib
 import re
 import subprocess
 import sys
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 
 # Link Control bits, as in the pci-aspm-default property (IOPCIFamily, IOPCIPrivate.h)
 L0S, L1, CLKREQ = 0x1, 0x2, 0x100
@@ -244,6 +245,19 @@ def run(command):
     return result.stdout
 
 
+def measure_package(seconds):
+    """Only powermetrics runs as root, never this script: that matters when it comes straight from the network."""
+    command = ["/usr/bin/powermetrics", "--samplers", "cpu_power", "-n", "1", "-i", str(seconds * 1000)]
+    if os.geteuid() != 0:
+        print("powermetrics needs administrator rights: sudo may ask for your password.", file=sys.stderr)
+        command.insert(0, "sudo")
+    print("Measuring for %d s, leave the Mac idle..." % seconds, file=sys.stderr)
+    package = parse_package(run(command).decode(errors="replace"))
+    if package is None:
+        raise DoctorError("powermetrics reported no package C-states (Intel Macs only)")
+    return package
+
+
 def positive(text):
     value = int(text)
     if not 1 <= value <= 3600:
@@ -252,8 +266,8 @@ def positive(text):
 
 
 def main(arguments=None):
-    parser = argparse.ArgumentParser(description="Find PCIe devices that may keep an Intel Mac out of deep package C-states. Changes nothing.")
-    parser.add_argument("--package", action="store_true", help="also measure the package C-states with powermetrics (needs sudo); leave the Mac idle meanwhile")
+    parser = argparse.ArgumentParser(prog="pciepowerdoctor", description="Find PCIe devices that may keep an Intel Mac out of deep package C-states. Changes nothing.")
+    parser.add_argument("--package", action="store_true", help="also measure the package C-states with powermetrics (asks for your password); leave the Mac idle meanwhile")
     parser.add_argument("--seconds", type=positive, default=30, help="length of the --package measurement (default 30)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--input", metavar="FILE", help="read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac")
@@ -272,13 +286,7 @@ def main(arguments=None):
             # Without -l only the PCI devices come with properties: no serial numbers of disks and the like
             data = run(["ioreg", "-a", "-r", "-c", "IOPCIDevice"])
         rows = report(parse_registry(data))
-        package = None
-        if options.package:
-            print("Measuring for %d s, leave the Mac idle..." % options.seconds, file=sys.stderr)
-            text = run(["powermetrics", "--samplers", "cpu_power", "-n", "1", "-i", str(options.seconds * 1000)])
-            package = parse_package(text.decode(errors="replace"))
-            if package is None:
-                raise DoctorError("powermetrics reported no package C-states (Intel Macs only)")
+        package = measure_package(options.seconds) if options.package else None
     except DoctorError as error:
         print("error: %s" % error, file=sys.stderr)
         return 2
