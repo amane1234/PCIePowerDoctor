@@ -33,6 +33,10 @@ jobs:
           test "$status" -le 1
           # Refused unless the runner allows kernel debugging
           /usr/bin/python3 - --live < pciepowerdoctor.py || test $? -eq 1
+          # The runner has no link to read, so call the reader itself
+          sysctl kern.bootargs; csrutil status || true
+          /usr/bin/python3 -c 'import pciepowerdoctor; print(pciepowerdoctor.READER)' > reader.py
+          sudo /usr/bin/python3 -I reader.py 0:0:0 0:4:0 0:31:7
           # A virtual machine may report no package C-states, so this only shows what happens
           /usr/bin/python3 - --package --seconds 2 --lang ko < pciepowerdoctor.py || echo "exit code $?"
           ioreg -a -r -c IOPCIDevice > ioreg.plist
