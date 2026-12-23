@@ -76,3 +76,7 @@ The property names and rules come from Apple's open source [IOPCIFamily](https:/
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+## License
+
+[MIT](LICENSE)

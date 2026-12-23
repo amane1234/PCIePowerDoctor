@@ -66,3 +66,7 @@ sudo python3 pciepowerdoctor.py --package
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+## 라이선스
+
+[MIT](LICENSE)
