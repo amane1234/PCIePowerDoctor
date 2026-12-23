@@ -100,9 +100,33 @@ class Registry(unittest.TestCase):
 
     def test_no_link(self):
         # Integrated devices, legacy PCI, an empty root port, and an integrated endpoint below a bridge
+        behind_old_bridge = nub("OLD", "0", port=7, children=[driver("IOPCI2PCIBridge", card_reader(port=None, caps=None))])
+        self.assertEqual([row["name"] for row in rows(port("1D", behind_old_bridge))], ["OLD"])
         self.assertEqual(rows(nub("IGPU", "2", code=0x030000, port=9, caps=None),
-                              nub("SMBUS", "1F,4", code=0x0C0500, port=None, caps=None), port("1C"),
-                              port("1D", card_reader(port=None, caps=None))), [])
+                              nub("SMBUS", "1F,4", code=0x0C0500, port=None, caps=None), port("1C")), [])
+
+    def test_nothing_published(self):
+        row, = rows(port("1D", card_reader(port=None, caps=None)))
+        self.assertEqual(row["verdict"], doctor.UNKNOWN)
+        self.assertIn("no link information", row["reason"])
+
+    def test_port_off(self):
+        row, = rows(port("1D", card_reader(aspm=2), aspm=0))
+        self.assertEqual(row["verdict"], doctor.SUSPECT)
+        self.assertIn("off at the port", row["reason"])
+        row, = rows(port("1D", card_reader(aspm=2, children=[driver("D")]), aspm=0))
+        self.assertEqual(row["verdict"], doctor.CHECK)
+        # Injected by OpenCore: macOS set both ends, but up to macOS 14 the port still shows its value at boot
+        row, = rows(port("1D", card_reader(aspm=data(2)), aspm=0))
+        self.assertEqual(row["verdict"], doctor.OK)
+
+    def test_hidden_device(self):
+        for extra in ({"IOPCIExpressSlotStatus": 1 << 6}, {"IOPCIExpressLinkStatus": 1 << 13, "caps": BOTH | 1 << 20}):
+            row, = rows(port("1D", **extra))
+            self.assertEqual(row["verdict"], doctor.CHECK)
+            self.assertIn("does not list it", row["reason"])
+            self.assertEqual(len(rows(port("1D", card_reader(), **extra))), 1)
+        self.assertEqual(rows(port("1D", IOPCIExpressSlotStatus=0, IOPCIExpressLinkStatus=1 << 13)), [])
 
     def test_nested_and_listed_twice(self):
         reader = card_reader()
@@ -113,7 +137,8 @@ class Registry(unittest.TestCase):
         expected = "PciRoot(0x0)/Pci(0x1C,0x2)/Pci(0x0,0x0)/Pci(0x3,0x0)/Pci(0x0,0x0)"
         for roots in ((root,), (root, switch, inner, reader), (reader, inner, switch, root)):
             found = rows(*roots)
-            self.assertEqual(len(found), 3)
+            # The port at the bottom of the switch has no link of its own to the top
+            self.assertEqual([row["name"] for row in found], ["RTSX", "SW"])
             self.assertEqual((found[0]["verdict"], found[0]["device_path"]), (doctor.SUSPECT, expected))
 
     def test_whole_registry(self):
@@ -137,6 +162,83 @@ class Registry(unittest.TestCase):
         for raw in (b"", b"\n", b"garbage", plistlib.dumps([]), plistlib.dumps("text"), plistlib.dumps([driver("X")])):
             with self.assertRaises(doctor.DoctorError):
                 doctor.parse_registry(raw)
+
+
+def config_space(device_id, link_control, link_caps=BOTH, port_type=0, power=0, l1ss=None, ltr=None):
+    """Registers of a device, as {offset: value}: power management at 0x40, PCI Express at 0x70."""
+    space = {0: device_id, 4: 1 << 20, 0x34: 0x40, 0x40: 0x7001, 0x44: power, 0x70: port_type << 20 | 0x10, 0x7C: link_caps,
+             0x80: 0x1011 << 16 | link_control, 0x94: 0, 0x98: 0, 0x100: 0x14810001, 0x148: 0x1E}
+    if ltr is not None:
+        space.update({0x94: 1 << 11, 0x98: ltr << 10})
+    if l1ss is not None:
+        space.update({0x14C: 0x1F, 0x150: l1ss})
+    return space
+
+
+class Live(unittest.TestCase):
+    PORT, READER = 0x9D148086, 0x525A10EC
+
+    def rows(self, device, above, **options):
+        reader = card_reader(pcidebug="2:0:0", **options)
+        devices = doctor.parse_registry(plistlib.dumps([port("1D", reader, pcidebug="0:29:0(2:2)")]))
+        helper = {"__name__": "helper"}
+        exec(doctor.READER, helper)
+        spaces = {"2:0:0": device, "0:29:0": above}
+
+        def run(command):
+            self.assertEqual(command[0], "sudo")
+            self.assertEqual(command[-2:], ["0:29:0", "2:0:0"])
+            return json.dumps({address: helper["probe"](lambda offset: spaces[address].get(offset, 0))
+                               for address in command[-2:]}).encode()
+
+        with mock.patch.object(doctor, "run", side_effect=run), mock.patch.object(doctor.os, "geteuid", return_value=501), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(doctor.read_live(devices))
+        return doctor.report(devices)
+
+    def test_structure(self):
+        helper = {"__name__": "helper"}
+        exec(doctor.READER, helper)
+        self.assertEqual(helper["ctypes"].sizeof(helper["Parameters"]), 32)
+        self.assertEqual(helper["Parameters"].value.offset, 16)
+
+    def test_off(self):
+        # The registry says that L1 is on, the registers know better. Off at one end is off
+        for device, above in ((0, 2), (2, 0), (1, 1)):
+            row, = self.rows(config_space(self.READER, device), config_space(self.PORT, above), aspm=2, children=[driver("D")])
+            self.assertEqual((row["verdict"], row["live"]), (doctor.SUSPECT, True))
+            self.assertIn("device_path", row)
+
+    def test_on(self):
+        row, = self.rows(config_space(self.READER, 0x142), config_space(self.PORT, 0x42), aspm=0)
+        self.assertEqual((row["verdict"], row["aspm_set"]), (doctor.OK, "L1"))
+
+    def test_details(self):
+        for options, word in (({"l1ss": 0}, "L1.1"), ({"l1ss": 3}, "L1.1"), ({"ltr": 0}, "LTR"), ({"l1ss": 0xF, "ltr": 1}, None)):
+            row, = self.rows(config_space(self.READER, 2, **options), config_space(self.PORT, 2, **options))
+            self.assertEqual(row["verdict"], doctor.CHECK if word else doctor.OK)
+            self.assertIn(word or "right now", row["reason"])
+
+    def test_powered_down(self):
+        row, = self.rows(config_space(self.READER, 0, power=3), config_space(self.PORT, 0))
+        self.assertEqual(row["verdict"], doctor.OK)
+
+    def test_unusable(self):
+        # Switched off, or another device at this address: the registry decides
+        for space in ({0: 0xFFFFFFFF}, config_space(0x12348086, 2)):
+            row, = self.rows(space, config_space(self.PORT, 2))
+            self.assertEqual((row["verdict"], row["live"]), (doctor.SUSPECT, False))
+
+    def test_endless_lists(self):
+        space = config_space(self.READER, 2)
+        space.update({0x70: 0x4010, 0x148: 0x10000001})
+        row, = self.rows(space, config_space(self.PORT, 2))
+        self.assertEqual(row["verdict"], doctor.OK)
+
+    def test_refused(self):
+        devices = doctor.parse_registry(plistlib.dumps([port("1D", card_reader(pcidebug="2:0:0"), pcidebug="0:29:0(2:2)")]))
+        with mock.patch.object(doctor, "run", return_value=b"refused\n"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(doctor.read_live(devices))
 
 
 class Package(unittest.TestCase):
@@ -241,10 +343,12 @@ class Language(unittest.TestCase):
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tr" and isinstance(node.args[0], ast.Constant):
                 messages.add(node.args[0].value)
-            if isinstance(node, ast.FunctionDef) and node.name == "diagnose":
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("diagnose"):
                 messages |= {inner.value.elts[1].value for inner in ast.walk(node) if isinstance(inner, ast.Return)}
         # Chosen by a table in print_report
         messages |= {"never by macOS", "off"}
+        # Not a verdict of diagnose, but of report
+        messages.add("something is attached to this port, but macOS does not list it: it may be hidden or have failed to start")
         self.assertEqual(messages, set(doctor.KOREAN))
 
     def test_same_placeholders(self):

@@ -6,7 +6,7 @@
 
 PCIe 링크가 하나라도 깨어 있으면 CPU 패키지 전체가 깊이 잠들지 못합니다. 흔한 원인은 안 쓰는 카드리더처럼 macOS 드라이버가 없는 장치입니다. 드라이버가 없으니 링크 절전(ASPM)을 켜 줄 곳도 없습니다. 실제로 제 Comet Lake 노트북도 안 쓰는 Realtek RTS525A 카드리더를 떼어내기 전까지는 C3에서 더 내려가지 않았습니다.
 
-정보를 읽기만 하고 시스템 설정은 건드리지 않습니다. kext나 부트 인자도 필요 없습니다.
+정보를 읽기만 하고 시스템 설정은 건드리지 않습니다. kext도 필요 없습니다.
 
 ## 사용법
 
@@ -39,6 +39,7 @@ python3 pciepowerdoctor.py --package
 | 옵션 | 설명 |
 |---|---|
 | `--package` | `powermetrics`로 패키지 C-state까지 측정 (암호 필요) |
+| `--live` | PCI 레지스터에서 현재 상태를 직접 읽음 (아래 설명 참고) |
 | `--seconds N` | 측정 시간(초), 기본값 30 |
 | `--json` | 결과를 JSON으로 출력 (항상 영어) |
 | `--lang ko\|en` | 출력 언어. 지정하지 않으면 터미널 언어(`LANG`)를 따름 |
@@ -57,6 +58,23 @@ python3 pciepowerdoctor.py --package
 | `UNKNOWN` | 드라이버는 있지만 macOS가 ASPM을 설정한 적이 없거나, 필요한 값을 읽을 수 없음 |
 | `OK` | L1이 켜져 있음 |
 
+포트에 뭔가 연결돼 있는데 macOS 장치 목록에 없을 때도 `CHECK`로 나옵니다.
+
+## 레지스터 직접 읽기
+
+기본적으로는 macOS가 알려 주는 값만 보는데, 이 값은 지금 상태와 다를 수 있습니다. `--live`를 붙이면 링크 양쪽의 레지스터를 직접 읽어서 ASPM L1과 L1 substate, LTR(지연 시간 보고)이 지금 켜져 있는지 확실하게 알려 줍니다.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py | python3 - --live
+```
+
+macOS는 아래 두 가지가 다 있어야 이걸 허용합니다.
+
+- 부트 인자 `debug=0x100`
+- 커널 디버깅을 허용하는 SIP 설정: `csr-active-config`의 `0x4` 비트, 또는 복구 모드에서 `csrutil enable --without debug`
+
+둘 다 보안을 낮추는 설정이니 확인이 끝나면 되돌려 놓으세요. 설정이 안 돼 있으면 안내만 띄우고 원래 방식대로 진단합니다. 관리자 권한으로는 짧은 읽기 코드만 실행되고, 레지스터에 쓰는 일은 없습니다.
+
 ## SUSPECT가 나왔다면
 
 아래 방법을 한 번에 하나씩만 해 보고, 그때마다 `--package` 결과가 달라졌는지 비교해 보세요.
@@ -72,7 +90,7 @@ python3 pciepowerdoctor.py --package
 - `pci-aspm-default` 값을 보고 판단하는데, macOS 버전에 따라 이 값의 의미가 다릅니다.
   - macOS 14까지는 부팅할 때 하드웨어에서 읽은 값입니다. 그 뒤에 드라이버가 바꿨어도 알 수 없습니다.
   - macOS 15부터는 macOS나 드라이버가 마지막으로 설정한 값입니다. 아무도 설정하지 않았으면 이 값이 아예 없고 바이오스 설정이 그대로 남는데, 바이오스가 어떻게 설정했는지는 IORegistry에 나오지 않습니다.
-- 가장 깊은 C-state에 필요할 수 있는 L1 substate(L1.1, L1.2)와, 드라이버가 장치 전원을 꺼 뒀는지는 알 수 없습니다.
+- 가장 깊은 C-state에 필요할 수 있는 L1 substate(L1.1, L1.2)와 LTR, 드라이버가 장치 전원을 꺼 뒀는지는 `--live`로만 알 수 있습니다.
 - `SUSPECT`가 나왔다고 그 장치가 꼭 범인인 건 아닙니다. USB 장치나 오디오, 디스플레이, 소프트웨어 때문에 깊이 못 자는 경우도 있습니다.
 - Apple silicon은 지원하지 않습니다.
 

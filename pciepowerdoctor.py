@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PCIePowerDoctor: find PCIe devices that may keep an Intel Mac out of deep package C-states.
 
-Read only: it runs `ioreg` (and `powermetrics` with --package), and changes nothing.
+Read only: it runs `ioreg`, `powermetrics` with --package, and reads PCI registers with --live. It changes nothing.
 """
 
 import argparse
@@ -12,13 +12,13 @@ import re
 import subprocess
 import sys
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 # Link Control bits, as in the pci-aspm-default property (IOPCIFamily, IOPCIPrivate.h)
 L0S, L1, CLKREQ = 0x1, 0x2, 0x100
 
 # Device/port type in the PCI Express Capabilities register, bits 7:4
-ROOT_PORT, INTEGRATED_ENDPOINT, EVENT_COLLECTOR = 4, 9, 10
+ROOT_PORT, SWITCH_PORT, REVERSE_BRIDGE, INTEGRATED_ENDPOINT, EVENT_COLLECTOR = 4, 6, 8, 9, 10
 
 SUSPECT, CHECK, OK, UNKNOWN = "SUSPECT", "CHECK", "OK", "UNKNOWN"
 ORDER = {SUSPECT: 0, CHECK: 1, UNKNOWN: 2, OK: 3}
@@ -79,8 +79,29 @@ KOREAN = {
     "powermetrics reported no package C-states (Intel Macs only)":
         "powermetrics 결과에 패키지 C-state가 없습니다 (인텔 맥에서만 나옵니다)",
     "must be 1 to 3600": "1부터 3600 사이여야 합니다",
-    "--package measures this Mac and cannot be combined with --input":
-        "--package는 지금 쓰는 맥을 측정하므로 --input과 함께 쓸 수 없습니다",
+    "--package and --live need this Mac and cannot be combined with --input":
+        "--package와 --live는 지금 쓰는 맥에서만 되므로 --input과 함께 쓸 수 없습니다",
+    "macOS publishes no link information for it": "macOS가 이 장치의 링크 정보를 알려 주지 않습니다",
+    "ASPM L1 is on at the device but off at the port above it, so the link does not use it":
+        "장치 쪽은 ASPM L1이 켜져 있는데 연결된 포트 쪽이 꺼져 있어서, 실제로는 쓰이지 않습니다",
+    "the device is powered down right now (D3)": "지금은 장치 전원이 내려가 있습니다 (D3)",
+    "both ends support ASPM L1, but it is off right now": "양쪽 다 ASPM L1을 지원하는데 지금 꺼져 있습니다",
+    "ASPM L1 is on, but its substates L1.1 and L1.2 are off: the deepest C-states may be out of reach":
+        "ASPM L1은 켜져 있지만 하위 상태인 L1.1과 L1.2가 꺼져 있습니다. 가장 깊은 C-state까지는 못 내려갈 수 있습니다",
+    "ASPM L1 is on, but latency reporting (LTR) is off: the deepest C-states may be out of reach":
+        "ASPM L1은 켜져 있지만 지연 시간 보고(LTR)가 꺼져 있습니다. 가장 깊은 C-state까지는 못 내려갈 수 있습니다",
+    "ASPM L1 is on right now": "지금 ASPM L1이 켜져 있습니다",
+    "something is attached to this port, but macOS does not list it: it may be hidden or have failed to start":
+        "이 포트에 뭔가 연결돼 있는데 macOS 장치 목록에는 없습니다. 숨겨졌거나 초기화에 실패한 장치일 수 있습니다",
+    "[read from the registers]": "[레지스터에서 읽음]",
+    "PCI devices seen: %d. Those without a link of their own (ports, and devices inside of the CPU or chipset) are not listed.":
+        "찾은 PCI 장치는 모두 %d개입니다. 포트나 CPU·칩셋 내장 장치처럼 자체 링크가 없는 것은 목록에서 뺐습니다.",
+    "Reading PCI registers needs administrator rights: sudo may ask for your password.":
+        "PCI 레지스터를 관리자 권한으로 읽습니다. 암호를 물어볼 수 있습니다.",
+    "macOS refused access to the PCI registers, so --live is left out. It needs the boot-arg debug=0x100 and SIP that allows kernel debugging (bit 0x4 of csr-active-config).":
+        "macOS가 PCI 레지스터 접근을 막아서 --live 없이 진행합니다. 부트 인자 debug=0x100과, 커널 디버깅을 허용하는 SIP 설정(csr-active-config의 0x4 비트)이 필요합니다.",
+    "read the present state from the PCI registers (asks for your password; needs the boot-arg debug=0x100 and SIP that allows kernel debugging)":
+        "PCI 레지스터에서 현재 상태를 직접 읽음 (암호 필요. 부트 인자 debug=0x100과 커널 디버깅을 허용하는 SIP 설정이 있어야 함)",
     "Find PCIe devices that may keep an Intel Mac out of deep package C-states. Changes nothing.":
         "인텔 맥이 깊은 패키지 C-state로 못 내려가게 막는 PCIe 장치를 찾습니다. 시스템 설정은 건드리지 않습니다.",
     "also measure the package C-states with powermetrics (asks for your password); leave the Mac idle meanwhile":
@@ -103,6 +124,74 @@ def terminal_language():
     # The first one that is set wins, as in setlocale(3)
     locale = next(filter(None, map(os.environ.get, ("LC_ALL", "LC_MESSAGES", "LANG"))), "")
     return "ko" if re.match(r"ko(?![A-Za-z])", locale) else "en"
+
+# Run by --live as root, in a process of its own, to keep the code with these rights short. It only ever reads (method 0),
+# and only the capability lists and the registers below: some devices do not like a dump of everything
+READER = r"""
+import ctypes, json, sys
+
+def probe(read):
+    identity = read(0)
+    if identity in (0, 0xFFFFFFFF):
+        return None
+    found = {"id": identity}
+    at = read(0x34) & 0xFC if read(4) >> 20 & 1 else 0
+    for _ in range(48):
+        if at < 0x40:
+            break
+        head = read(at)
+        if head & 0xFF == 0x01:
+            found["power_state"] = read(at + 4) & 3
+        elif head & 0xFF == 0x10:
+            found.update(link_caps=read(at + 0x0C), link_control=read(at + 0x10) & 0xFFFF,
+                         device_caps2=read(at + 0x24), device_control2=read(at + 0x28) & 0xFFFF)
+        at = head >> 8 & 0xFC
+    at = 0x100 if "link_caps" in found else 0
+    for _ in range(96):
+        if at < 0x100:
+            break
+        head = read(at)
+        if head in (0, 0xFFFFFFFF):
+            break
+        if head & 0xFFFF == 0x1E:
+            found.update(l1ss_caps=read(at + 4), l1ss_control=read(at + 8))
+        at = head >> 20 & 0xFFC
+    return found
+
+class Parameters(ctypes.Structure):
+    # IOPCIDiagnosticsParameters in IOPCIPrivate.h
+    _fields_ = [("options", ctypes.c_uint32), ("space", ctypes.c_uint32), ("width", ctypes.c_uint32),
+                ("reserved", ctypes.c_uint32), ("value", ctypes.c_uint64), ("address", ctypes.c_uint64)]
+
+def main():
+    u32, pointer, size = ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t
+    kit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+    kit.IOServiceMatching.restype, kit.IOServiceMatching.argtypes = pointer, [ctypes.c_char_p]
+    kit.IOServiceGetMatchingService.restype, kit.IOServiceGetMatchingService.argtypes = u32, [u32, pointer]
+    kit.IOServiceOpen.argtypes = [u32, u32, u32, ctypes.POINTER(u32)]
+    kit.IOConnectCallStructMethod.argtypes = [u32, u32, pointer, size, pointer, ctypes.POINTER(size)]
+    bridge, connection = kit.IOServiceGetMatchingService(0, kit.IOServiceMatching(b"IOPCIBridge")), u32()
+    task = u32.in_dll(ctypes.CDLL(None), "mach_task_self_")
+    if not bridge or kit.IOServiceOpen(bridge, task, 0x99000001, ctypes.byref(connection)):
+        print("refused")
+        return
+
+    def reader(bus, device, function):
+        def read(offset):
+            asked = Parameters(space=0, width=32, address=offset | function << 16 | device << 19 | bus << 24)
+            answer, length = Parameters(), size(ctypes.sizeof(Parameters))
+            error = kit.IOConnectCallStructMethod(connection, 0, ctypes.byref(asked), ctypes.sizeof(asked),
+                                                  ctypes.byref(answer), ctypes.byref(length))
+            if error:
+                sys.exit("cannot read PCI registers: 0x%x" % (error & 0xFFFFFFFF))
+            return answer.value & 0xFFFFFFFF
+        return read
+
+    print(json.dumps({address: probe(reader(*map(int, address.split(":")))) for address in sys.argv[1:]}))
+
+if __name__ == "__main__":
+    main()
+"""
 
 
 class DoctorError(Exception):
@@ -140,7 +229,13 @@ class Device:
         self.pci_class = None if code is None else (code >> 8) & 0xFFFF
         self.express = number(entry.get("IOPCIExpressCapabilities"))
         self.link_caps = number(entry.get("IOPCIExpressLinkCapabilities"))
+        self.link_status = number(entry.get("IOPCIExpressLinkStatus"))
+        self.slot_status = number(entry.get("IOPCIExpressSlotStatus"))
         self.aspm_default = number(entry.get("pci-aspm-default"))
+        # Data comes from the firmware or OpenCore, and macOS then applies it to both ends. A number is from macOS itself
+        self.aspm_injected = isinstance(entry.get("pci-aspm-default"), bytes)
+        self.has_devices = False
+        self.live = None
         self.drivers = []
 
     @property
@@ -166,10 +261,33 @@ class Device:
         return None if self.aspm_default is None else self.aspm_default & 0x3
 
     @property
+    def bus_address(self):
+        """bus:device:function without the bus range that bridges add. None if it is something else."""
+        match = re.match(r"\d+:\d+:\d+(?=\(|$)", self.address)
+        return match and match.group()
+
+    @property
+    def is_port(self):
+        """True for the upper end of a link."""
+        return self.port_type in (ROOT_PORT, SWITCH_PORT) and self.pci_class == 0x0604
+
+    @property
     def has_link(self):
-        """True for the lower end of a link: not for root ports and devices inside of the chipset or CPU."""
-        return (self.parent is not None and self.express is not None and bool(self.link_caps)
-                and self.port_type not in (ROOT_PORT, INTEGRATED_ENDPOINT, EVENT_COLLECTOR))
+        """True for the lower end of a link: not for ports and devices inside of the chipset or CPU."""
+        if self.parent is None or self.port_type in (ROOT_PORT, SWITCH_PORT, REVERSE_BRIDGE, INTEGRATED_ENDPOINT, EVENT_COLLECTOR):
+            return False
+        # Below a port there is always a link, even if macOS publishes nothing about it
+        return self.parent.is_port or (self.express is not None and bool(self.link_caps))
+
+    @property
+    def hides_device(self):
+        """True for a port that has something attached, although macOS lists nothing below it."""
+        if not self.is_port or self.has_devices:
+            return False
+        present = (self.slot_status or 0) & 1 << 6
+        # Data Link Layer Link Active counts only if the port reports it
+        active = (self.link_caps or 0) & 1 << 20 and (self.link_status or 0) & 1 << 13
+        return bool(present or active)
 
     def device_path(self):
         """EFI device path for OpenCore DeviceProperties. None if a location is not device[,function] in hex."""
@@ -211,6 +329,8 @@ def parse_registry(data):
             elif current.parent is None:
                 # ioreg -r may list a nested device a second time as a root of its own, without its parent
                 current.parent = parent
+            if parent is not None:
+                parent.has_devices = True
         for child in entry.get("IORegistryEntryChildren", []):
             name = child.get("IOObjectClass", "?")
             if current is not parent and name != "IOPCIDevice" and not name.endswith("Client") \
@@ -229,6 +349,8 @@ def diagnose(device):
     """(verdict, reason) for the link above a device."""
     supported, port = device.aspm_supported, device.parent.aspm_supported
     driver = bool(device.drivers)
+    if not device.link_caps:
+        return UNKNOWN, "macOS publishes no link information for it"
     if port is None:
         return UNKNOWN, "the port above it reports no link capabilities"
     if not supported & port & L1:
@@ -242,24 +364,59 @@ def diagnose(device):
             return SUSPECT, "both ends support ASPM L1, macOS never set it, and no driver is attached that could; the firmware may have left it off"
         return UNKNOWN, "both ends support ASPM L1, but macOS never set it: only the firmware's setting counts, which is not visible"
     if device.aspm_enabled & L1:
+        port_enabled = device.parent.aspm_enabled
+        if not device.aspm_injected and port_enabled is not None and not port_enabled & L1:
+            return CHECK if driver else SUSPECT, "ASPM L1 is on at the device but off at the port above it, so the link does not use it"
         return OK, "ASPM L1 is on"
     if not driver:
         return SUSPECT, "both ends support ASPM L1, it is off, and no driver is attached that could turn it on"
     return CHECK, "both ends support ASPM L1, but it is off (up to macOS 14: was off at boot, its driver may have changed it)"
 
 
+def diagnose_live(device, port):
+    """Like diagnose, from the registers that READER read at both ends."""
+    if not device["link_caps"] & port["link_caps"] & L1 << 10:
+        if not device["link_caps"] & L1 << 10:
+            return CHECK, "the device does not support ASPM L1: the link stays awake unless the device is powered down"
+        return CHECK, "the port above it does not support ASPM L1: the link stays awake unless the device is powered down"
+    if device.get("power_state") == 3:
+        return OK, "the device is powered down right now (D3)"
+    if not device["link_control"] & port["link_control"] & L1:
+        return SUSPECT, "both ends support ASPM L1, but it is off right now"
+    # Bits 3:2 are ASPM L1.1 and L1.2, in the capability as well as in the control register
+    if device.get("l1ss_caps", 0) & port.get("l1ss_caps", 0) & 0xC \
+            and not device.get("l1ss_control", 0) & port.get("l1ss_control", 0) & 0xC:
+        return CHECK, "ASPM L1 is on, but its substates L1.1 and L1.2 are off: the deepest C-states may be out of reach"
+    if device["device_caps2"] & port["device_caps2"] & 1 << 11 \
+            and not device["device_control2"] & port["device_control2"] & 1 << 10:
+        return CHECK, "ASPM L1 is on, but latency reporting (LTR) is off: the deepest C-states may be out of reach"
+    return OK, "ASPM L1 is on right now"
+
+
 def report(devices):
     rows = []
     for device in devices:
+        if device.hides_device:
+            rows.append({
+                "verdict": CHECK, "reason": "something is attached to this port, but macOS does not list it: it may be hidden or have failed to start",
+                "name": device.name, "id": device.pci_id, "kind": device.kind, "address": device.address, "drivers": device.drivers,
+                "aspm_supported": "?", "aspm_port_supported": aspm_text(device.aspm_supported), "aspm_set": aspm_text(device.aspm_enabled),
+                "l1_possible": False, "live": False,
+            })
         if not device.has_link:
             continue
-        verdict, reason = diagnose(device)
+        live = bool(device.live and device.parent.live)
+        if live:
+            device.link_caps, device.parent.link_caps = device.live["link_caps"], device.parent.live["link_caps"]
+            device.aspm_default = device.live["link_control"] & device.parent.live["link_control"]
+        verdict, reason = diagnose_live(device.live, device.parent.live) if live else diagnose(device)
         row = {
             "verdict": verdict, "reason": reason, "name": device.name, "id": device.pci_id, "kind": device.kind,
             "address": device.address, "drivers": device.drivers,
             "aspm_supported": aspm_text(device.aspm_supported),
             "aspm_port_supported": aspm_text(device.parent.aspm_supported),
             "aspm_set": aspm_text(device.aspm_enabled),
+            "live": live,
             "l1_possible": bool((device.aspm_supported or 0) & (device.parent.aspm_supported or 0) & L1),
         }
         path = device.device_path()
@@ -286,7 +443,7 @@ def package_text(states):
     return line + "\n" + tr("The package never went below C%d. If the Mac was idle, something keeps it awake; a PCIe link is one possible cause.") % deepest
 
 
-def print_report(rows, package):
+def print_report(rows, package, total):
     if not rows:
         print(tr("No PCIe link below a root port was found."))
     for row in rows:
@@ -295,7 +452,7 @@ def print_report(rows, package):
         print("    " + tr("ASPM: supported by device %s, by port %s; set: %s") % (
             tr(row["aspm_supported"]), tr(row["aspm_port_supported"]),
             tr({"?": "never by macOS", "none": "off"}.get(row["aspm_set"], row["aspm_set"]))))
-        print("    " + tr(row["reason"]))
+        print("    " + tr(row["reason"]) + (" " + tr("[read from the registers]") if row["live"] else ""))
         if "device_path" in row:
             print("    " + tr("to try: pci-aspm-default = <02000000> (Data) on %s") % row["device_path"])
         print()
@@ -304,6 +461,7 @@ def print_report(rows, package):
         print()
     verdicts = [row["verdict"] for row in rows]
     print(tr("Suspects: %d, to check: %d, links in total: %d.") % (verdicts.count(SUSPECT), verdicts.count(CHECK), len(rows)))
+    print(tr("PCI devices seen: %d. Those without a link of their own (ports, and devices inside of the CPU or chipset) are not listed.") % total)
     if any("device_path" in row for row in rows):
         print(tr("Turning ASPM on can hang a device or the Mac. Keep a bootable copy of your EFI and change one device at a time."))
     print(tr("A suspect is a lead, not a proof: compare --package before and after a change."))
@@ -317,6 +475,31 @@ def run(command):
     if result.returncode:
         raise DoctorError(tr("%s failed: %s") % (command[0], result.stderr.decode(errors="replace").strip()))
     return result.stdout
+
+
+def read_live(devices):
+    """Read the registers at both ends of every link, into Device.live. False if macOS does not allow it."""
+    wanted = {}
+    for device in devices:
+        for end in (device, device.parent) if device.has_link else ():
+            if end.bus_address:
+                wanted[end.bus_address] = end
+    if not wanted:
+        return True
+    command = [sys.executable, "-I", "-c", READER] + sorted(wanted)
+    if os.geteuid() != 0:
+        print(tr("Reading PCI registers needs administrator rights: sudo may ask for your password."), file=sys.stderr)
+        command.insert(0, "sudo")
+    output = run(command).decode()
+    if output.strip() == "refused":
+        return False
+    for address, found in json.loads(output).items():
+        device = wanted[address]
+        # Bus numbers can change after the start: use nothing that belongs to another device
+        if found and "link_caps" in found and device.vendor is not None and device.device is not None \
+                and found["id"] == (device.device & 0xFFFF) << 16 | device.vendor & 0xFFFF:
+            device.live = found
+    return True
 
 
 def measure_package(seconds):
@@ -347,14 +530,15 @@ def main(arguments=None):
     language = chosen[-1] if chosen else terminal_language()
     parser = argparse.ArgumentParser(prog="pciepowerdoctor", allow_abbrev=False, description=tr("Find PCIe devices that may keep an Intel Mac out of deep package C-states. Changes nothing."))
     parser.add_argument("--package", action="store_true", help=tr("also measure the package C-states with powermetrics (asks for your password); leave the Mac idle meanwhile"))
+    parser.add_argument("--live", action="store_true", help=tr("read the present state from the PCI registers (asks for your password; needs the boot-arg debug=0x100 and SIP that allows kernel debugging)"))
     parser.add_argument("--seconds", type=positive, default=30, help=tr("length of the --package measurement (default 30)"))
     parser.add_argument("--json", action="store_true", help=tr("print the report as JSON"))
     parser.add_argument("--input", metavar="FILE", help=tr("read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac"))
     parser.add_argument("--lang", choices=("en", "ko"), help=tr("language of the messages (default: that of the terminal)"))
     parser.add_argument("--version", action="version", version=VERSION)
     options = parser.parse_args(arguments)
-    if options.input and options.package:
-        parser.error(tr("--package measures this Mac and cannot be combined with --input"))
+    if options.input and (options.package or options.live):
+        parser.error(tr("--package and --live need this Mac and cannot be combined with --input"))
     try:
         if options.input:
             try:
@@ -365,15 +549,18 @@ def main(arguments=None):
         else:
             # Without -l only the PCI devices come with properties: no serial numbers of disks and the like
             data = run(["ioreg", "-a", "-r", "-c", "IOPCIDevice"])
-        rows = report(parse_registry(data))
+        devices = parse_registry(data)
+        if options.live and not read_live(devices):
+            print(tr("macOS refused access to the PCI registers, so --live is left out. It needs the boot-arg debug=0x100 and SIP that allows kernel debugging (bit 0x4 of csr-active-config)."), file=sys.stderr)
+        rows = report(devices)
         package = measure_package(options.seconds) if options.package else None
     except DoctorError as error:
         print(tr("error: %s") % error, file=sys.stderr)
         return 2
     if options.json:
-        print(json.dumps({"version": VERSION, "links": rows, "package_c_states": package}, indent=2))
+        print(json.dumps({"version": VERSION, "devices": len(devices), "links": rows, "package_c_states": package}, indent=2))
     else:
-        print_report(rows, package)
+        print_report(rows, package, len(devices))
     return 1 if any(row["verdict"] == SUSPECT for row in rows) else 0
 
 

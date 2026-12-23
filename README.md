@@ -6,7 +6,7 @@ Finds PCIe devices that may keep an Intel Mac or Hackintosh out of deep package 
 
 A PCIe link that stays awake keeps the whole processor package awake. A typical culprit is a device without a macOS driver, such as an unused card reader: nothing ever turns on its link power management (ASPM). On one Comet Lake laptop, the package never went below C3 until an unused Realtek RTS525A card reader was removed.
 
-The tool only reads. It needs no kernel extension and no boot argument, and it changes nothing.
+The tool only reads. It needs no kernel extension, and it changes nothing.
 
 ## Usage
 
@@ -39,6 +39,7 @@ python3 pciepowerdoctor.py --package
 | Option | Description |
 |---|---|
 | `--package` | Measure the package C-states with `powermetrics` (asks for your password) |
+| `--live` | Read the present state from the PCI registers, see below |
 | `--seconds N` | Length of that measurement, 30 seconds by default |
 | `--json` | Print the report as JSON (always in English) |
 | `--lang en\|ko` | Language of the messages; by default that of the terminal (`LANG`) |
@@ -65,6 +66,23 @@ Example (made up):
 | `UNKNOWN` | The device has a driver but macOS never set ASPM, or a value is missing |
 | `OK` | L1 is on |
 
+`CHECK` also marks a port that has something attached which macOS does not list.
+
+## Reading the registers
+
+By default, the tool knows only what macOS publishes, which may be out of date. `--live` reads the registers at both ends of every link, and so tells for sure whether ASPM L1, its substates and latency reporting (LTR) are on right now:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/amane1234/PCIePowerDoctor/main/pciepowerdoctor.py | python3 - --live
+```
+
+macOS allows this only with both of these:
+
+- the boot argument `debug=0x100`
+- SIP that allows kernel debugging: bit `0x4` of `csr-active-config`, or `csrutil enable --without debug` in recovery mode
+
+Both make the Mac less secure, so undo them afterwards. Without them, the tool says so and goes on with what macOS publishes. Only a short reader runs as root, and it never writes.
+
 ## What to do about a suspect
 
 Try one thing at a time, and compare `--package` before and after:
@@ -80,7 +98,7 @@ The path assumes that the PCI root is `PciRoot(0x0)`, as on nearly all laptops a
 - The tool relies on the `pci-aspm-default` property. Its meaning changed:
   - Up to macOS 14, it is what the hardware had at boot. A driver may have changed ASPM since.
   - Since macOS 15, it is what macOS or a driver set last. If nobody did, it is missing and the firmware's setting remains, which the registry does not show.
-- L1 substates (L1.1, L1.2), which the deepest states may need, are not in the registry, and neither is a device powered down by its driver.
+- L1 substates (L1.1, L1.2) and LTR, which the deepest states may need, are not in the registry, and neither is a device powered down by its driver. Use `--live` for these.
 - A suspect is a lead, not a proof. USB devices, audio, displays and software also keep the package awake.
 - Apple silicon is not supported.
 
