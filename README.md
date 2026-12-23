@@ -38,17 +38,17 @@ Example (made up):
 ```
 [SUSPECT] 2:0:0  pci10ec,525a  vendor specific  RTSX
     driver: none
-    ASPM: device L0s+L1, port L0s+L1, at boot none
-    both ends support ASPM L1, it was off at boot, and no driver is attached that could turn it on
+    ASPM: supported by device L0s+L1, by port L0s+L1; set: none
+    both ends support ASPM L1, it is off, and no driver is attached that could turn it on
     to try: pci-aspm-default = <02000000> (Data) on PciRoot(0x0)/Pci(0x1D,0x4)/Pci(0x0,0x0)
 ```
 
 | Verdict | Meaning |
 |---|---|
-| `SUSPECT` | Both ends of the link support ASPM L1, it was off at boot, and the device has no driver |
-| `CHECK` | L1 was off at boot but there is a driver that may have turned it on since, or one end does not support L1 |
-| `UNKNOWN` | macOS does not publish the values |
-| `OK` | L1 was on at boot |
+| `SUSPECT` | Both ends of the link support ASPM L1, but it is off or macOS never set it, and the device has no driver |
+| `CHECK` | L1 is off although the device has a driver, or one end does not support L1 |
+| `UNKNOWN` | The device has a driver but macOS never set ASPM, or a value is missing |
+| `OK` | L1 is on |
 
 ## What to do about a suspect
 
@@ -62,7 +62,9 @@ The path assumes that the PCI root is `PciRoot(0x0)`, as on nearly all laptops a
 
 ## Limits
 
-- ASPM values are those macOS found (or was told to use) at boot. The registry does not show the present ones.
+- The tool relies on the `pci-aspm-default` property. Its meaning changed:
+  - Up to macOS 14, it is what the hardware had at boot. A driver may have changed ASPM since.
+  - Since macOS 15, it is what macOS or a driver set last. If nobody did, it is missing and the firmware's setting remains, which the registry does not show.
 - L1 substates (L1.1, L1.2), which the deepest states may need, are not in the registry, and neither is a device powered down by its driver.
 - A suspect is a lead, not a proof. USB devices, audio, displays and software also keep the package awake.
 - Apple silicon is not supported.

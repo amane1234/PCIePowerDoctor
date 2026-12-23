@@ -84,7 +84,12 @@ class Registry(unittest.TestCase):
         self.assertIn("the port above it does not", row["reason"])
 
     def test_missing_values(self):
-        row, = rows(port("1D", card_reader(aspm=None)))
+        # Since macOS 15 the property is missing until macOS or a driver sets ASPM
+        row, = rows(port("1D", card_reader(aspm=None), aspm=None))
+        self.assertEqual(row["verdict"], doctor.SUSPECT)
+        self.assertIn("never set", row["reason"])
+        self.assertIn("device_path", row)
+        row, = rows(port("1D", card_reader(aspm=None, children=[driver("D")])))
         self.assertEqual(row["verdict"], doctor.UNKNOWN)
         row, = rows(port("1D", card_reader(), caps=None))
         self.assertEqual(row["verdict"], doctor.UNKNOWN)
@@ -162,6 +167,7 @@ class Program(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("[SUSPECT]", out)
         self.assertIn("1 suspect,", out)
+        self.assertIn("set: none", out)
         self.assertEqual(self.main(plistlib.dumps([port("1D", card_reader(aspm=2))]))[0], 0)
         code, out, err = self.main(b"garbage")
         self.assertEqual((code, out), (2, ""))

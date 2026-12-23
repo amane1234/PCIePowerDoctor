@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 # Link Control bits, as in the pci-aspm-default property (IOPCIFamily, IOPCIPrivate.h)
 L0S, L1, CLKREQ = 0x1, 0x2, 0x100
@@ -158,13 +158,17 @@ def diagnose(device):
     if not supported & port & L1:
         side = "the device" if not supported & L1 else "the port above it"
         return CHECK, "%s does not support ASPM L1: the link stays awake unless the device is powered down" % side
+    # Up to macOS 14 pci-aspm-default is what the hardware had at boot. Since macOS 15 it is what macOS or a driver set
+    # last, and missing when nobody did: then the setting of the firmware remains, which the registry does not show
     if device.aspm_enabled is None:
-        return UNKNOWN, "macOS published no pci-aspm-default for it"
+        if not driver:
+            return SUSPECT, "both ends support ASPM L1, macOS never set it, and no driver is attached that could; the firmware may have left it off"
+        return UNKNOWN, "both ends support ASPM L1, but macOS never set it: only the firmware's setting counts, which is not visible"
     if device.aspm_enabled & L1:
-        return OK, "ASPM L1 was on at boot"
+        return OK, "ASPM L1 is on"
     if not driver:
-        return SUSPECT, "both ends support ASPM L1, it was off at boot, and no driver is attached that could turn it on"
-    return CHECK, "both ends support ASPM L1 but it was off at boot; its driver may have turned it on since"
+        return SUSPECT, "both ends support ASPM L1, it is off, and no driver is attached that could turn it on"
+    return CHECK, "both ends support ASPM L1, but it is off (up to macOS 14: was off at boot, its driver may have changed it)"
 
 
 def report(devices):
@@ -178,10 +182,11 @@ def report(devices):
             "address": device.address, "drivers": device.drivers,
             "aspm_supported": aspm_text(device.aspm_supported),
             "aspm_port_supported": aspm_text(device.parent.aspm_supported),
-            "aspm_at_boot": aspm_text(device.aspm_enabled),
+            "aspm_set": aspm_text(device.aspm_enabled),
+            "l1_possible": bool((device.aspm_supported or 0) & (device.parent.aspm_supported or 0) & L1),
         }
         path = device.device_path()
-        if path and verdict in (SUSPECT, CHECK) and "off at boot" in reason:
+        if path and row["l1_possible"] and verdict != OK:
             row["device_path"] = path
         rows.append(row)
     rows.sort(key=lambda row: (ORDER[row["verdict"]], bool(row["drivers"]), row["address"]))
@@ -211,8 +216,8 @@ def print_report(rows, package):
     for row in rows:
         print("[%s] %s  %s  %s  %s" % (row["verdict"], row["address"] or "?", row["id"], row["kind"], row["name"]))
         print("    driver: %s" % (", ".join(row["drivers"]) or "none"))
-        print("    ASPM: device %s, port %s, at boot %s" % (
-            row["aspm_supported"], row["aspm_port_supported"], row["aspm_at_boot"]))
+        print("    ASPM: supported by device %s, by port %s; set: %s" % (
+            row["aspm_supported"], row["aspm_port_supported"], row["aspm_set"] if row["aspm_set"] != "?" else "never by macOS"))
         print("    %s" % row["reason"])
         if "device_path" in row:
             print("    to try: pci-aspm-default = <02000000> (Data) on %s" % row["device_path"])
@@ -226,7 +231,7 @@ def print_report(rows, package):
         len(rows), "" if len(rows) == 1 else "s"))
     if any("device_path" in row for row in rows):
         print("Turning ASPM on can hang a device or the Mac. Keep a bootable copy of your EFI and change one device at a time.")
-    print("ASPM values are those macOS found at boot, not the present ones. A suspect is a lead, not a proof: compare --package before and after a change.")
+    print("A suspect is a lead, not a proof: compare --package before and after a change.")
 
 
 def run(command):
