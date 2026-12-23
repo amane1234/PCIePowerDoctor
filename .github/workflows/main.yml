@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Unit tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Read the registry of the runner
+        # A virtual machine may have no PCIe link at all: only an error (2) is a failure
+        if: runner.os == 'macOS'
+        run: |
+          status=0
+          /usr/bin/python3 pciepowerdoctor.py || status=$?
+          test "$status" -le 1
+          ioreg -a -r -c IOPCIDevice > ioreg.plist
+          /usr/bin/python3 - <<'PY'
+          import plistlib
+          roots = plistlib.load(open("ioreg.plist", "rb"))
+          print(type(roots).__name__, len(roots))
+          for root in roots:
+              print({key: root.get(key) for key in ("IOObjectClass", "IORegistryEntryName", "IORegistryEntryLocation", "IORegistryEntryID", "pcidebug", "vendor-id", "class-code", "IOPCIExpressCapabilities", "IOPCIExpressLinkCapabilities", "pci-aspm-default")})
+              print("  children:", [(child.get("IOObjectClass"), len(child)) for child in root.get("IORegistryEntryChildren", [])])
+          PY
