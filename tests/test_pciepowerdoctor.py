@@ -220,14 +220,17 @@ class Live(unittest.TestCase):
             self.assertIn(word or "right now", row["reason"])
 
     def test_powered_down(self):
-        row, = self.rows(config_space(self.READER, 0, power=3), config_space(self.PORT, 0))
-        self.assertEqual(row["verdict"], doctor.OK)
+        for caps in (BOTH, 0x11):
+            row, = self.rows(config_space(self.READER, 0, link_caps=caps, power=3), config_space(self.PORT, 0))
+            self.assertEqual(row["verdict"], doctor.OK)
+        row, = self.rows({0: 0xFFFFFFFF}, config_space(self.PORT, 2))
+        self.assertEqual((row["verdict"], row["live"]), (doctor.UNKNOWN, False))
+        self.assertNotIn("device_path", row)
 
-    def test_unusable(self):
-        # Switched off, or another device at this address: the registry decides
-        for space in ({0: 0xFFFFFFFF}, config_space(0x12348086, 2)):
-            row, = self.rows(space, config_space(self.PORT, 2))
-            self.assertEqual((row["verdict"], row["live"]), (doctor.SUSPECT, False))
+    def test_other_device(self):
+        # Another device at this address: the registry decides
+        row, = self.rows(config_space(0x12348086, 2), config_space(self.PORT, 2))
+        self.assertEqual((row["verdict"], row["live"]), (doctor.SUSPECT, False))
 
     def test_endless_lists(self):
         space = config_space(self.READER, 2)
@@ -248,10 +251,26 @@ class Package(unittest.TestCase):
     def test_blocked(self):
         states = doctor.parse_package(self.TEXT)
         self.assertEqual(states, {2: 3.1, 3: 87.0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0})
-        self.assertIn("never went below C3", doctor.package_text(states))
+        self.assertEqual(doctor.deepest_state(states), 3)
 
-    def test_deep(self):
-        self.assertIn("reached C8", doctor.package_text({3: 1.0, 8: 60.0, 10: 0}))
+    def test_conclusion(self):
+        suspect, check, fine = ({"verdict": verdict} for verdict in (doctor.SUSPECT, doctor.CHECK, doctor.OK))
+        for links, package, words in (
+                ([suspect], None, "Change nothing yet"), ([check], None, "Change nothing yet"), ([fine], None, "Nothing stands out"),
+                ([], None, "Nothing stands out"), ([suspect], {3: 1.0, 8: 60.0, 10: 0}, "nothing to do"),
+                ([suspect], {3: 1.0, 7: 0.5, 8: 0}, "no need to change"), ([suspect], {2: 0, 3: 0}, "never slept"),
+                ([check, suspect], {3: 90.0, 6: 0}, "marked SUSPECT"), ([check, fine], {3: 90.0, 6: 0}, "marked CHECK"),
+                ([fine], {3: 90.0, 6: 0}, "links look fine")):
+            self.assertIn(words, doctor.conclude(links, package))
+
+    def test_no_advice_when_it_sleeps(self):
+        found = rows(port("1D", card_reader()))
+        for package, advice in ((None, True), ({3: 90.0, 6: 0}, True), ({3: 9.0, 6: 50.0}, False)):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                doctor.print_report(found, package, 2)
+            self.assertEqual("to try" in out.getvalue(), advice)
+            self.assertEqual("can hang" in out.getvalue(), advice)
+            self.assertIn("Realtek vendor specific (pci10ec,525a)", out.getvalue())
 
     def test_other_output(self):
         self.assertIsNone(doctor.parse_package("CPU Power: 20 mW\n"))
@@ -306,6 +325,10 @@ class Program(unittest.TestCase):
         self.assertEqual((code, out), (2, ""))
         self.assertTrue(err.startswith("error: "))
 
+    def test_interrupted(self):
+        with mock.patch.object(doctor, "run", side_effect=KeyboardInterrupt), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(doctor.main(["--lang", "en"]), 130)
+
     def test_korean(self):
         raw = plistlib.dumps([port("1D", card_reader())])
         code, out, _ = self.main(raw, "--lang", "ko")
@@ -345,9 +368,12 @@ class Language(unittest.TestCase):
                 messages.add(node.args[0].value)
             if isinstance(node, ast.FunctionDef) and node.name.startswith("diagnose"):
                 messages |= {inner.value.elts[1].value for inner in ast.walk(node) if isinstance(inner, ast.Return)}
+            if isinstance(node, ast.FunctionDef) and node.name == "conclude":
+                messages |= {inner.value.value for inner in ast.walk(node) if isinstance(inner, ast.Return)}
         # Chosen by a table in print_report
         messages |= {"never by macOS", "off"}
-        # Not a verdict of diagnose, but of report
+        # Not verdicts of diagnose, but of report
+        messages.add("the device does not answer: it is probably switched off, and then it blocks nothing")
         messages.add("something is attached to this port, but macOS does not list it: it may be hidden or have failed to start")
         self.assertEqual(messages, set(doctor.KOREAN))
 

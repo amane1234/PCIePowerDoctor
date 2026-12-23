@@ -45,14 +45,14 @@ python3 pciepowerdoctor.py --package
 | `--lang en\|ko` | Language of the messages; by default that of the terminal (`LANG`) |
 | `--input FILE` | Read a saved `ioreg -a -r -c IOPCIDevice` instead of this Mac |
 
-The exit code is 0 without suspects, 1 with at least one suspect, and 2 after an error.
+The exit code is 0 without suspects, 1 with at least one suspect, 2 after an error, and 130 if you stop it with Ctrl-C.
 
 ## Verdicts
 
 Example (made up):
 
 ```
-[SUSPECT] 2:0:0  pci10ec,525a  vendor specific  RTSX
+[SUSPECT] Realtek vendor specific (pci10ec,525a)  RTSX  2:0:0
     driver: none
     ASPM: supported by device L0s+L1, by port L0s+L1; set: off
     both ends support ASPM L1, it is off, and no driver is attached that could turn it on
@@ -65,6 +65,8 @@ Example (made up):
 | `CHECK` | L1 is off although the device has a driver, or one end does not support L1 |
 | `UNKNOWN` | The device has a driver but macOS never set ASPM, or a value is missing |
 | `OK` | L1 is on |
+
+The report ends with a conclusion: whether you need to change anything at all. It is only certain with `--package`. If the package reaches C6 or deeper, you can ignore a `SUSPECT` or `CHECK`.
 
 `CHECK` also marks a port that has something attached which macOS does not list.
 

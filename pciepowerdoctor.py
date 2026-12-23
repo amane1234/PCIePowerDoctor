@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 # Link Control bits, as in the pci-aspm-default property (IOPCIFamily, IOPCIPrivate.h)
 L0S, L1, CLKREQ = 0x1, 0x2, 0x100
@@ -27,6 +27,14 @@ CLASSES = {
     0x0106: "SATA controller", 0x0108: "NVMe SSD", 0x0200: "Ethernet", 0x0280: "Wi-Fi/network",
     0x0300: "GPU", 0x0302: "GPU", 0x0403: "audio", 0x0604: "PCI bridge", 0x0805: "SD card reader",
     0x0880: "system peripheral", 0x0C03: "USB controller", 0xFF00: "vendor specific",
+}
+
+VENDORS = {
+    0x025E: "Solidigm", 0x1002: "AMD", 0x1022: "AMD", 0x106B: "Apple", 0x10DE: "NVIDIA", 0x10EC: "Realtek", 0x1179: "Toshiba",
+    0x11AB: "Marvell", 0x1217: "O2 Micro", 0x126F: "Silicon Motion", 0x1344: "Micron", 0x144D: "Samsung", 0x14C3: "MediaTek",
+    0x14E4: "Broadcom", 0x15B7: "SanDisk/WD", 0x168C: "Qualcomm Atheros", 0x1969: "Qualcomm Atheros", 0x17A0: "Genesys Logic",
+    0x17CB: "Qualcomm", 0x197B: "JMicron", 0x1987: "Phison", 0x1B21: "ASMedia", 0x1B4B: "Marvell", 0x1C5C: "SK hynix",
+    0x1CC1: "ADATA", 0x1E0F: "Kioxia", 0x2646: "Kingston", 0x8086: "Intel", 0xC0A9: "Crucial",
 }
 
 # Messages in Korean. Those not listed stay in English, as do the verdicts and the JSON report
@@ -50,10 +58,27 @@ KOREAN = {
     "both ends support ASPM L1, but it is off (up to macOS 14: was off at boot, its driver may have changed it)":
         "양쪽 다 ASPM L1을 지원하는데 꺼져 있습니다 (macOS 14까지는 부팅 때 값이라, 그 뒤에 드라이버가 켰을 수도 있습니다)",
     "Package C-states: %s": "패키지 C-state: %s",
-    "The package reached C%d, so nothing blocks deep idle all the time.":
-        "C%d까지 내려갔습니다. 깊은 절전을 계속 막고 있는 장치는 없습니다.",
-    "The package never went below C%d. If the Mac was idle, something keeps it awake; a PCIe link is one possible cause.":
-        "C%d보다 깊이 내려가지 못했습니다. 맥을 쓰지 않고 있었다면 뭔가가 막고 있는 것이고, PCIe 링크 때문일 수 있습니다.",
+    "unknown vendor": "제조사 미상",
+    "Stopped.": "중단했습니다.",
+    "the device does not answer: it is probably switched off, and then it blocks nothing":
+        "장치가 응답하지 않습니다. 전원이 꺼진 상태로 보이며, 그렇다면 절전을 막지 않습니다",
+    "Conclusion: %s": "결론: %s",
+    "Change nothing yet. Run it again with --package while the Mac is idle, to see whether these links matter at all.":
+        "아직 아무것도 바꾸지 마세요. 맥을 쓰지 않을 때 --package를 붙여 다시 돌려서, 실제로 문제가 되는지부터 확인하세요.",
+    "Nothing stands out. Run it with --package while the Mac is idle, to see how deep the package sleeps.":
+        "눈에 띄는 문제는 없습니다. 절전이 어디까지 내려가는지 보려면 맥을 쓰지 않을 때 --package를 붙여 돌려 보세요.",
+    "There is nothing to do: the package reaches the deepest states. You can ignore the links marked SUSPECT or CHECK.":
+        "손댈 것이 없습니다. 가장 깊은 절전까지 잘 내려갑니다. SUSPECT나 CHECK로 나온 장치가 있어도 무시해도 됩니다.",
+    "No PCIe link blocks deep idle all the time, so there is no need to change anything. C8 and deeper often need the display to be off.":
+        "깊은 절전을 계속 막고 있는 PCIe 장치는 없으니 바꿀 필요가 없습니다. C8부터는 화면이 꺼져야 내려가는 경우가 많습니다.",
+    "The package never slept at all: the Mac was busy, or C-states are off in the firmware setup. Settle that first, then measure again.":
+        "절전에 한 번도 들어가지 않았습니다. 맥이 바쁘게 돌고 있었거나 바이오스에서 C-state가 꺼져 있을 수 있습니다. 이것부터 확인하고 다시 재 보세요.",
+    "The package does not get to deep idle. Start with the first link marked SUSPECT.":
+        "깊은 절전으로 내려가지 못합니다. SUSPECT로 나온 첫 번째 장치부터 손보세요.",
+    "The package does not get to deep idle, and no link is an obvious cause. Try the links marked CHECK one at a time.":
+        "깊은 절전으로 내려가지 못하는데, 뚜렷한 범인은 없습니다. CHECK로 나온 장치를 하나씩 시험해 보세요.",
+    "The package does not get to deep idle, but the PCIe links look fine. Look at USB devices, audio, running programs, and the package C-state limit in the firmware setup.":
+        "깊은 절전으로 내려가지 못하지만 PCIe 쪽은 문제가 없어 보입니다. USB 장치, 오디오, 실행 중인 프로그램, 바이오스의 패키지 C-state 제한을 확인해 보세요.",
     "No PCIe link below a root port was found.": "루트 포트에 연결된 PCIe 장치를 찾지 못했습니다.",
     "none": "없음",
     "off": "꺼짐",
@@ -236,6 +261,7 @@ class Device:
         self.aspm_injected = isinstance(entry.get("pci-aspm-default"), bytes)
         self.has_devices = False
         self.live = None
+        self.silent = False
         self.drivers = []
 
     @property
@@ -375,12 +401,12 @@ def diagnose(device):
 
 def diagnose_live(device, port):
     """Like diagnose, from the registers that READER read at both ends."""
+    if device.get("power_state") == 3:
+        return OK, "the device is powered down right now (D3)"
     if not device["link_caps"] & port["link_caps"] & L1 << 10:
         if not device["link_caps"] & L1 << 10:
             return CHECK, "the device does not support ASPM L1: the link stays awake unless the device is powered down"
         return CHECK, "the port above it does not support ASPM L1: the link stays awake unless the device is powered down"
-    if device.get("power_state") == 3:
-        return OK, "the device is powered down right now (D3)"
     if not device["link_control"] & port["link_control"] & L1:
         return SUSPECT, "both ends support ASPM L1, but it is off right now"
     # Bits 3:2 are ASPM L1.1 and L1.2, in the capability as well as in the control register
@@ -399,7 +425,7 @@ def report(devices):
         if device.hides_device:
             rows.append({
                 "verdict": CHECK, "reason": "something is attached to this port, but macOS does not list it: it may be hidden or have failed to start",
-                "name": device.name, "id": device.pci_id, "kind": device.kind, "address": device.address, "drivers": device.drivers,
+                "name": device.name, "id": device.pci_id, "vendor": VENDORS.get(device.vendor), "kind": device.kind, "address": device.address, "drivers": device.drivers,
                 "aspm_supported": "?", "aspm_port_supported": aspm_text(device.aspm_supported), "aspm_set": aspm_text(device.aspm_enabled),
                 "l1_possible": False, "live": False,
             })
@@ -409,9 +435,13 @@ def report(devices):
         if live:
             device.link_caps, device.parent.link_caps = device.live["link_caps"], device.parent.live["link_caps"]
             device.aspm_default = device.live["link_control"] & device.parent.live["link_control"]
-        verdict, reason = diagnose_live(device.live, device.parent.live) if live else diagnose(device)
+        if device.silent:
+            verdict, reason = UNKNOWN, "the device does not answer: it is probably switched off, and then it blocks nothing"
+        else:
+            verdict, reason = diagnose_live(device.live, device.parent.live) if live else diagnose(device)
         row = {
-            "verdict": verdict, "reason": reason, "name": device.name, "id": device.pci_id, "kind": device.kind,
+            "verdict": verdict, "reason": reason, "name": device.name, "id": device.pci_id,
+            "vendor": VENDORS.get(device.vendor), "kind": device.kind,
             "address": device.address, "drivers": device.drivers,
             "aspm_supported": aspm_text(device.aspm_supported),
             "aspm_port_supported": aspm_text(device.parent.aspm_supported),
@@ -420,7 +450,7 @@ def report(devices):
             "l1_possible": bool((device.aspm_supported or 0) & (device.parent.aspm_supported or 0) & L1),
         }
         path = device.device_path()
-        if path and row["l1_possible"] and verdict != OK:
+        if path and row["l1_possible"] and verdict != OK and not device.silent:
             row["device_path"] = path
         rows.append(row)
     rows.sort(key=lambda row: (ORDER[row["verdict"]], bool(row["drivers"]), row["address"]))
@@ -435,36 +465,58 @@ def parse_package(text):
     return {int(state): float(share) for state, share in re.findall(r"C(\d+):\s*([\d.]+)%", match.group(1))}
 
 
-def package_text(states):
-    deepest = max((state for state, share in states.items() if share > 0), default=0)
-    line = tr("Package C-states: %s") % ", ".join("C%d %.1f%%" % item for item in sorted(states.items()))
+def deepest_state(package):
+    return max((state for state, share in package.items() if share > 0), default=0)
+
+
+def conclude(rows, package):
+    """What to do now, in one paragraph."""
+    verdicts = [row["verdict"] for row in rows]
+    if package is None:
+        if SUSPECT in verdicts or CHECK in verdicts:
+            return "Change nothing yet. Run it again with --package while the Mac is idle, to see whether these links matter at all."
+        return "Nothing stands out. Run it with --package while the Mac is idle, to see how deep the package sleeps."
+    deepest = deepest_state(package)
+    if deepest >= 8:
+        return "There is nothing to do: the package reaches the deepest states. You can ignore the links marked SUSPECT or CHECK."
     if deepest >= 6:
-        return line + "\n" + tr("The package reached C%d, so nothing blocks deep idle all the time.") % deepest
-    return line + "\n" + tr("The package never went below C%d. If the Mac was idle, something keeps it awake; a PCIe link is one possible cause.") % deepest
+        return "No PCIe link blocks deep idle all the time, so there is no need to change anything. C8 and deeper often need the display to be off."
+    if deepest == 0:
+        return "The package never slept at all: the Mac was busy, or C-states are off in the firmware setup. Settle that first, then measure again."
+    if SUSPECT in verdicts:
+        return "The package does not get to deep idle. Start with the first link marked SUSPECT."
+    if CHECK in verdicts:
+        return "The package does not get to deep idle, and no link is an obvious cause. Try the links marked CHECK one at a time."
+    return "The package does not get to deep idle, but the PCIe links look fine. Look at USB devices, audio, running programs, and the package C-state limit in the firmware setup."
 
 
 def print_report(rows, package, total):
+    # No advice to change what works
+    advise = package is None or 0 < deepest_state(package) < 6
     if not rows:
         print(tr("No PCIe link below a root port was found."))
     for row in rows:
-        print("[%s] %s  %s  %s  %s" % (row["verdict"], row["address"] or "?", row["id"], tr(row["kind"]), row["name"]))
+        print("[%s] %s %s (%s)  %s  %s" % (
+            row["verdict"], row["vendor"] or tr("unknown vendor"), tr(row["kind"]), row["id"], row["name"], row["address"]))
         print("    " + tr("driver: %s") % (", ".join(row["drivers"]) or tr("none")))
         print("    " + tr("ASPM: supported by device %s, by port %s; set: %s") % (
             tr(row["aspm_supported"]), tr(row["aspm_port_supported"]),
             tr({"?": "never by macOS", "none": "off"}.get(row["aspm_set"], row["aspm_set"]))))
         print("    " + tr(row["reason"]) + (" " + tr("[read from the registers]") if row["live"] else ""))
-        if "device_path" in row:
+        if "device_path" in row and advise:
             print("    " + tr("to try: pci-aspm-default = <02000000> (Data) on %s") % row["device_path"])
         print()
     if package is not None:
-        print(package_text(package))
+        print(tr("Package C-states: %s") % ", ".join("C%d %.1f%%" % item for item in sorted(package.items())))
         print()
     verdicts = [row["verdict"] for row in rows]
     print(tr("Suspects: %d, to check: %d, links in total: %d.") % (verdicts.count(SUSPECT), verdicts.count(CHECK), len(rows)))
     print(tr("PCI devices seen: %d. Those without a link of their own (ports, and devices inside of the CPU or chipset) are not listed.") % total)
-    if any("device_path" in row for row in rows):
+    print()
+    print(tr("Conclusion: %s") % tr(conclude(rows, package)))
+    if advise and any("device_path" in row for row in rows):
         print(tr("Turning ASPM on can hang a device or the Mac. Keep a bootable copy of your EFI and change one device at a time."))
-    print(tr("A suspect is a lead, not a proof: compare --package before and after a change."))
+        print(tr("A suspect is a lead, not a proof: compare --package before and after a change."))
 
 
 def run(command):
@@ -495,6 +547,7 @@ def read_live(devices):
         return False
     for address, found in json.loads(output).items():
         device = wanted[address]
+        device.silent = found is None
         # Bus numbers can change after the start: use nothing that belongs to another device
         if found and "link_caps" in found and device.vendor is not None and device.device is not None \
                 and found["id"] == (device.device & 0xFFFF) << 16 | device.vendor & 0xFFFF:
@@ -557,8 +610,12 @@ def main(arguments=None):
     except DoctorError as error:
         print(tr("error: %s") % error, file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("\n" + tr("Stopped."), file=sys.stderr)
+        return 130
     if options.json:
-        print(json.dumps({"version": VERSION, "devices": len(devices), "links": rows, "package_c_states": package}, indent=2))
+        print(json.dumps({"version": VERSION, "devices": len(devices), "links": rows, "package_c_states": package,
+                          "conclusion": conclude(rows, package)}, indent=2))
     else:
         print_report(rows, package, len(devices))
     return 1 if any(row["verdict"] == SUSPECT for row in rows) else 0
